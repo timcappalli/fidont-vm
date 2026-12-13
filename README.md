@@ -37,7 +37,7 @@ flowchart LR
 ## Supported CTAP 2.3 Capabilities
 
 - **Post-Quantum, Composite & Classical Algorithms (16 total)**:
-  - Post-Quantum: `ML-DSA-44` (`-48`), `ML-DSA-65` (`-49`), `ML-DSA-87` (`-50`), `FN-DSA-512` (`-60`), `FN-DSA-1024` (`-61`)
+  - Post-Quantum: `ML-DSA-44` (`-48`), `ML-DSA-65` (`-49`), `ML-DSA-87` (`-50`), `FN-DSA-512` (`-59`), `FN-DSA-1024` (`-60`) (`draft-ietf-cose-falcon-07`)
   - PQ/Traditional Composites (`draft-ietf-jose-pq-composite-sigs-07`): `ML-DSA-65-ES384` (`-56`), `ML-DSA-87-ES384` (`-57`)
   - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
   - **Experimental Classical (Brainpool RFC 5639 / RFC 9864)**: `ESB384` (`brainpoolP384r1`, COSE `-267`, `crv: 258`) and `ESB512` (`brainpoolP512r1`, COSE `-268`, `crv: 259`)

@@ -294,6 +294,7 @@ fn main() {
             ctrl_for_build.clone(),
         )
         .expect("failed to initialize PiEnv / persistent store");
+        env.load_persisted_algorithms_into_control();
         ctrl_for_build.update_snapshot(env.snapshot());
         Ctap::new(env)
     };
@@ -328,6 +329,20 @@ fn main() {
     let mut active_req_desc: Option<(String, Instant)> = None;
 
     loop {
+        if control.algorithms_dirty.swap(false, Ordering::SeqCst) {
+            let cred_disabled = control.disabled_cred_algs();
+            let ps_disabled = control.disabled_ps_algs();
+            let mut ctap = ctap_shared.lock().unwrap();
+            let _ = ctap
+                .env()
+                .persist()
+                .set_disabled_credential_algorithms(&cred_disabled);
+            let _ = ctap
+                .env()
+                .persist()
+                .set_disabled_preview_sign_algorithms(&ps_disabled);
+        }
+
         if control.factory_reset_requested.swap(false, Ordering::SeqCst) {
             let mut ctap = ctap_shared.lock().unwrap();
             let _ = ctap.env().persist().reset();

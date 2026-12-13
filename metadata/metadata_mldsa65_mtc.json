@@ -279,11 +279,11 @@
       },
       {
         "type": "public-key",
-        "alg": -60
+        "alg": -59
       },
       {
         "type": "public-key",
-        "alg": -61
+        "alg": -60
       },
       {
         "type": "public-key",

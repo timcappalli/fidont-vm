@@ -420,6 +420,61 @@ impl Persist for PiEnv {
             Err(error) => Err(error.into()),
         })))
     }
+
+    fn disabled_credential_algorithms(&self) -> CtapResult<Vec<i64>> {
+        Ok(self.control.disabled_cred_algs())
+    }
+
+    fn set_disabled_credential_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
+        if algs.is_empty() {
+            self.remove(keys::DISABLED_CREDENTIAL_ALGORITHMS)?;
+        } else {
+            let mut buf = Vec::with_capacity(algs.len() * 8);
+            for &alg in algs {
+                buf.extend_from_slice(&alg.to_le_bytes());
+            }
+            self.insert(keys::DISABLED_CREDENTIAL_ALGORITHMS, &buf)?;
+        }
+        self.control.set_cred_algs_from_store(algs.to_vec());
+        Ok(())
+    }
+
+    fn disabled_preview_sign_algorithms(&self) -> CtapResult<Vec<i64>> {
+        Ok(self.control.disabled_ps_algs())
+    }
+
+    fn set_disabled_preview_sign_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
+        if algs.is_empty() {
+            self.remove(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS)?;
+        } else {
+            let mut buf = Vec::with_capacity(algs.len() * 8);
+            for &alg in algs {
+                buf.extend_from_slice(&alg.to_le_bytes());
+            }
+            self.insert(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, &buf)?;
+        }
+        self.control.set_ps_algs_from_store(algs.to_vec());
+        Ok(())
+    }
+}
+
+impl PiEnv {
+    /// Loads persisted disabled credential and `previewSign` algorithm lists from `store.bin`
+    /// into `ControlState` so the HTTP dashboard and live CTAP handler start in sync.
+    pub fn load_persisted_algorithms_into_control(&self) {
+        let decode = |key: usize| -> Vec<i64> {
+            match self.store.find(key) {
+                Ok(Some(bytes)) => bytes
+                    .chunks_exact(8)
+                    .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let cred = decode(keys::DISABLED_CREDENTIAL_ALGORITHMS);
+        let ps = decode(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS);
+        self.control.sync_algorithms_from_store(cred, ps);
+    }
 }
 
 impl HidConnection for PiEnv {

@@ -139,6 +139,9 @@ pub struct ControlState {
     pub ccid_connected: AtomicBool,
     pub cold_boot_requested: AtomicBool,
     pub factory_reset_requested: AtomicBool,
+    pub algorithms_dirty: AtomicBool,
+    disabled_cred_algs: Mutex<Vec<i64>>,
+    disabled_ps_algs: Mutex<Vec<i64>>,
     pending_decision: Mutex<Option<(UpDecision, Instant)>>,
     last_event: Mutex<String>,
     active_scp: Mutex<String>,
@@ -168,6 +171,9 @@ impl ControlState {
             ccid_connected: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
             factory_reset_requested: AtomicBool::new(false),
+            algorithms_dirty: AtomicBool::new(false),
+            disabled_cred_algs: Mutex::new(Vec::new()),
+            disabled_ps_algs: Mutex::new(Vec::new()),
             pending_decision: Mutex::new(None),
             last_event: Mutex::new("Started".to_string()),
             active_scp: Mutex::new("none".to_string()),
@@ -187,6 +193,199 @@ impl ControlState {
 
     pub fn set_touchly_dir(&self, dir: Option<PathBuf>) {
         *self.touchly.lock().unwrap() = Arc::new(TouchlyManager::new(dir, self.gadget_script.clone()));
+    }
+
+    pub fn sync_algorithms_from_store(&self, cred: Vec<i64>, ps: Vec<i64>) {
+        *self.disabled_cred_algs.lock().unwrap() = cred;
+        *self.disabled_ps_algs.lock().unwrap() = ps;
+        self.algorithms_dirty.store(false, Ordering::SeqCst);
+    }
+
+    pub fn set_cred_algs_from_store(&self, cred: Vec<i64>) {
+        *self.disabled_cred_algs.lock().unwrap() = cred;
+    }
+
+    pub fn set_ps_algs_from_store(&self, ps: Vec<i64>) {
+        *self.disabled_ps_algs.lock().unwrap() = ps;
+    }
+
+    pub fn disabled_cred_algs(&self) -> Vec<i64> {
+        self.disabled_cred_algs.lock().unwrap().clone()
+    }
+
+    pub fn disabled_ps_algs(&self) -> Vec<i64> {
+        self.disabled_ps_algs.lock().unwrap().clone()
+    }
+
+    pub fn set_algorithm_enabled(
+        &self,
+        scope: &str,
+        alg: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        match scope {
+            "credential" | "cred" => {
+                let valid = opensk::ctap::SUPPORTED_CRED_PARAMS
+                    .iter()
+                    .any(|p| p.alg as i64 == alg);
+                if !valid {
+                    return Err(format!("Unknown credential COSE algorithm: {alg}"));
+                }
+                let mut list = self.disabled_cred_algs.lock().unwrap();
+                if enabled {
+                    list.retain(|&a| a != alg);
+                } else if !list.contains(&alg) {
+                    list.push(alg);
+                }
+                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.record_event(&format!(
+                    "Credential algorithm {} ({alg}) {}",
+                    cred_alg_meta(alg).0,
+                    if enabled { "ENABLED" } else { "DISABLED" }
+                ));
+                Ok(())
+            }
+            "preview_sign" | "previewSign" | "ps" => {
+                if !opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(&alg) {
+                    return Err(format!("Unknown previewSign COSE algorithm: {alg}"));
+                }
+                let mut list = self.disabled_ps_algs.lock().unwrap();
+                if enabled {
+                    list.retain(|&a| a != alg);
+                } else if !list.contains(&alg) {
+                    list.push(alg);
+                }
+                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.record_event(&format!(
+                    "previewSign algorithm {} ({alg}) {}",
+                    preview_sign_alg_meta(alg).0,
+                    if enabled { "ENABLED" } else { "DISABLED" }
+                ));
+                Ok(())
+            }
+            _ => Err(format!(
+                "Invalid scope '{scope}' (expected 'credential' or 'preview_sign')"
+            )),
+        }
+    }
+
+    pub fn set_disabled_algorithms(&self, scope: &str, disabled: Vec<i64>) -> Result<(), String> {
+        match scope {
+            "credential" | "cred" => {
+                let filtered: Vec<i64> = disabled
+                    .into_iter()
+                    .filter(|alg| {
+                        opensk::ctap::SUPPORTED_CRED_PARAMS
+                            .iter()
+                            .any(|p| p.alg as i64 == *alg)
+                    })
+                    .collect();
+                *self.disabled_cred_algs.lock().unwrap() = filtered;
+                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.record_event("Updated enabled credential algorithms");
+                Ok(())
+            }
+            "preview_sign" | "previewSign" | "ps" => {
+                let filtered: Vec<i64> = disabled
+                    .into_iter()
+                    .filter(|alg| {
+                        opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(alg)
+                    })
+                    .collect();
+                *self.disabled_ps_algs.lock().unwrap() = filtered;
+                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.record_event("Updated enabled previewSign algorithms");
+                Ok(())
+            }
+            _ => Err(format!(
+                "Invalid scope '{scope}' (expected 'credential' or 'preview_sign')"
+            )),
+        }
+    }
+
+    pub fn apply_algorithm_preset(&self, scope: &str, preset: &str) -> Result<(), String> {
+        match scope {
+            "credential" | "cred" => {
+                let all: Vec<i64> = opensk::ctap::SUPPORTED_CRED_PARAMS
+                    .iter()
+                    .map(|p| p.alg as i64)
+                    .collect();
+                let keep: Box<dyn Fn(i64) -> bool> = match preset {
+                    "all" => Box::new(|_| true),
+                    "fido" | "standard" => Box::new(|a| cred_alg_meta(a).1 == "fido"),
+                    "experimental" => Box::new(|a| cred_alg_meta(a).1 == "experimental"),
+                    "classical" => Box::new(|a| cred_alg_meta(a).2 == "classical"),
+                    "pq" => Box::new(|a| cred_alg_meta(a).2 == "pq"),
+                    "es256" => Box::new(|a| a == -7),
+                    _ => return Err(format!("Unknown credential preset '{preset}'")),
+                };
+                let disabled: Vec<i64> = all.into_iter().filter(|&a| !keep(a)).collect();
+                *self.disabled_cred_algs.lock().unwrap() = disabled;
+                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.record_event(&format!("Applied credential algorithm preset: {preset}"));
+                Ok(())
+            }
+            "preview_sign" | "previewSign" | "ps" => {
+                let all = opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS;
+                let keep: Box<dyn Fn(i64) -> bool> = match preset {
+                    "all" => Box::new(|_| true),
+                    "non-arkg" => Box::new(|a| !opensk::ctap::preview_sign::is_arkg_alg(a)),
+                    "arkg" => Box::new(opensk::ctap::preview_sign::is_arkg_alg),
+                    "p256" => Box::new(|a| matches!(a, -9 | -7 | -300 | -70009 | -65539)),
+                    "none" => Box::new(|_| false),
+                    _ => return Err(format!("Unknown previewSign preset '{preset}'")),
+                };
+                let disabled: Vec<i64> = all.iter().copied().filter(|&a| !keep(a)).collect();
+                *self.disabled_ps_algs.lock().unwrap() = disabled;
+                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.record_event(&format!("Applied previewSign algorithm preset: {preset}"));
+                Ok(())
+            }
+            _ => Err(format!(
+                "Invalid scope '{scope}' (expected 'credential' or 'preview_sign')"
+            )),
+        }
+    }
+
+    pub fn algorithms_json(&self) -> String {
+        let disabled_cred = self.disabled_cred_algs();
+        let disabled_ps = self.disabled_ps_algs();
+
+        let cred_items: Vec<String> = opensk::ctap::SUPPORTED_CRED_PARAMS
+            .iter()
+            .map(|p| {
+                let alg = p.alg as i64;
+                let (name, tier, family, group) = cred_alg_meta(alg);
+                let enabled = !disabled_cred.contains(&alg);
+                format!(
+                    "{{\"alg\":{alg},\"name\":\"{}\",\"tier\":\"{}\",\"family\":\"{}\",\"group\":\"{}\",\"enabled\":{enabled}}}",
+                    json_escape(name),
+                    json_escape(tier),
+                    json_escape(family),
+                    json_escape(group)
+                )
+            })
+            .collect();
+
+        let ps_items: Vec<String> = opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS
+            .iter()
+            .map(|&alg| {
+                let (name, group) = preview_sign_alg_meta(alg);
+                let is_arkg = opensk::ctap::preview_sign::is_arkg_alg(alg);
+                let enabled = !disabled_ps.contains(&alg);
+                format!(
+                    "{{\"alg\":{alg},\"name\":\"{}\",\"group\":\"{}\",\"is_arkg\":{is_arkg},\"enabled\":{enabled}}}",
+                    json_escape(name),
+                    json_escape(group)
+                )
+            })
+            .collect();
+
+        format!(
+            "{{\"credential\":[{}],\"preview_sign\":[{}]}}",
+            cred_items.join(","),
+            ps_items.join(",")
+        )
     }
 
     pub fn ccid_policy(&self) -> CcidSecurityPolicy {
@@ -522,9 +721,10 @@ impl ControlState {
         let snap = self.snapshot.lock().unwrap().clone();
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
+        let algs_json = self.algorithms_json();
 
         format!(
-            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
@@ -549,6 +749,7 @@ impl ControlState {
             uptime_sec,
             last_event,
             touchly_json,
+            algs_json,
             json_escape(&snap.aaguid),
             snap.firmware_version,
             snap.resident_keys,
@@ -562,6 +763,50 @@ impl ControlState {
             snap.enterprise_enabled,
             snap.signature_counter
         )
+    }
+}
+
+/// Returns `(display_name, tier, family, group)` for a CTAP2 credential COSE algorithm.
+/// - `tier`: `"fido"` (FIDO Supported) vs `"experimental"` (FN-DSA, PQ/T Composite, Brainpool)
+/// - `family`: `"classical"` vs `"pq"`
+fn cred_alg_meta(alg: i64) -> (&'static str, &'static str, &'static str, &'static str) {
+    match alg {
+        -7 => ("ES256", "fido", "classical", "fido_classical"),
+        -35 => ("ES384", "fido", "classical", "fido_classical"),
+        -36 => ("ES512", "fido", "classical", "fido_classical"),
+        -47 => ("ES256K", "fido", "classical", "fido_classical"),
+        -8 => ("EdDSA (Ed25519)", "fido", "classical", "fido_classical"),
+        -53 => ("Ed448", "fido", "classical", "fido_classical"),
+        -257 => ("RS256", "fido", "classical", "fido_classical"),
+        -48 => ("ML-DSA-44", "fido", "pq", "fido_pq"),
+        -49 => ("ML-DSA-65", "fido", "pq", "fido_pq"),
+        -50 => ("ML-DSA-87", "fido", "pq", "fido_pq"),
+        -267 => ("ESB384 (Brainpool)", "experimental", "classical", "exp_classical"),
+        -268 => ("ESB512 (Brainpool)", "experimental", "classical", "exp_classical"),
+        -59 => ("FN-DSA-512", "experimental", "pq", "exp_pq"),
+        -60 => ("FN-DSA-1024", "experimental", "pq", "exp_pq"),
+        -56 => ("ML-DSA-65-ES384", "experimental", "pq", "exp_pq"),
+        -57 => ("ML-DSA-87-ES384", "experimental", "pq", "exp_pq"),
+        _ => ("Unknown", "experimental", "other", "other"),
+    }
+}
+
+fn preview_sign_alg_meta(alg: i64) -> (&'static str, &'static str) {
+    match alg {
+        -9 => ("ESP256", "full"),
+        -7 => ("ES256", "full"),
+        -51 => ("ESP384", "full"),
+        -35 => ("ES384", "full"),
+        -52 => ("ESP512", "full"),
+        -36 => ("ES512", "full"),
+        -300 => ("ESP256-split", "split"),
+        -70009 => ("ESP256-split*", "split"),
+        -301 => ("ESP384-split", "split"),
+        -302 => ("ESP512-split", "split"),
+        -65539 => ("ARKG-P256", "arkg"),
+        -65540 => ("ARKG-P384", "arkg"),
+        -65541 => ("ARKG-P521", "arkg"),
+        _ => ("Unknown", "other"),
     }
 }
 
@@ -1078,6 +1323,51 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
+        ("GET", "/api/algorithms") => ("200 OK", "application/json", control.algorithms_json()),
+        ("POST", "/api/algorithms") => {
+            let scope = query_param(target, "scope").unwrap_or("credential");
+            let res = if let Some(preset) = query_param(target, "preset") {
+                control.apply_algorithm_preset(scope, preset)
+            } else if let Some(disabled_csv) = query_param(target, "disabled") {
+                let mut parsed = Vec::new();
+                let mut parse_err = None;
+                for tok in disabled_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    match tok.parse::<i64>() {
+                        Ok(v) => parsed.push(v),
+                        Err(_) => {
+                            parse_err = Some(format!("Invalid COSE algorithm integer: '{tok}'"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = parse_err {
+                    Err(e)
+                } else {
+                    control.set_disabled_algorithms(scope, parsed)
+                }
+            } else if let Some(alg_str) = query_param(target, "alg") {
+                match alg_str.parse::<i64>() {
+                    Ok(alg) => {
+                        let enable = matches!(
+                            query_param(target, "enable").unwrap_or("true"),
+                            "1" | "true" | "on" | "yes"
+                        );
+                        control.set_algorithm_enabled(scope, alg, enable)
+                    }
+                    Err(_) => Err(format!("Invalid COSE algorithm integer: '{alg_str}'")),
+                }
+            } else {
+                Err("Provide alg & enable, preset, or disabled query parameter".to_string())
+            };
+            match res {
+                Ok(()) => ("200 OK", "application/json", control.algorithms_json()),
+                Err(err) => (
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
         _ => ("404 Not Found", "application/json", "{\"error\":\"not found\"}".to_string()),
     };
 
@@ -1140,6 +1430,17 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .usb-dev-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px; background: #0b1120; border: 1px solid #1e293b; border-radius: 8px; font-size: 0.77rem; }
   .usb-dev-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e2e8f0; word-break: break-word; }
   .sub-hdr { margin-top: 12px; padding-top: 10px; border-top: 1px solid #1f2937; font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #93c5fd; }
+  .alg-tier-box { margin-top: 8px; padding: 9px 10px; border-radius: 10px; background: #0b1120; border: 1px solid #1e293b; }
+  .alg-tier-box.exp { border-color: rgba(180, 83, 9, 0.55); background: rgba(69, 26, 3, 0.18); }
+  .alg-tier-hdr { display: flex; align-items: center; justify-content: space-between; font-size: 0.76rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #6ee7b7; }
+  .alg-tier-box.exp .alg-tier-hdr { color: #fcd34d; }
+  .alg-group-lbl { margin-top: 7px; margin-bottom: 4px; font-size: 0.71rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; }
+  .alg-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+  .alg-pill { flex: initial; padding: 4px 8px; font-size: 0.73rem; font-weight: 600; border-radius: 7px; border: 1px solid #334155; background: #0b1120; color: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .alg-pill.on { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+  .alg-pill.arkg.on { background: #1e3a8a; color: #93c5fd; border-color: #3b82f6; }
+  .alg-pill.exp.on { background: #451a03; color: #fcd34d; border-color: #b45309; }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
   .console-wrap { display: flex; flex-direction: column; height: calc(100vh - 96px); min-height: 540px; }
   .console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
   .console-toolbar .controls { display: flex; align-items: center; gap: 10px; font-size: 0.83rem; }
@@ -1349,6 +1650,37 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </div>
     </div>
 
+    <div class="card">
+      <h2>Credential Algorithms (<code>getInfo</code>) <span id="credAlgCount" class="pill on">-</span></h2>
+      <div class="preset-row">
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','all')">All</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','fido')">FIDO Supported</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','experimental')">Experimental Only</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','classical')">Classical</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','pq')">PQ</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','es256')">ES256 Only</button>
+      </div>
+      <div id="credAlgContainer"></div>
+      <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
+        Disabled algorithms are omitted from <code>getInfo.algorithms</code> and rejected in <code>MakeCredential</code> with <code>CTAP2_ERR_UNSUPPORTED_ALGORITHM</code> (<code>0x26</code>).
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><code>previewSign</code> / <code>previewSign7</code> Algorithms <span id="psAlgCount" class="pill on">-</span></h2>
+      <div class="preset-row">
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('preview_sign','all')">All</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('preview_sign','non-arkg')">Non-ARKG Only</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('preview_sign','arkg')">ARKG Only</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('preview_sign','p256')">P-256 Only</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('preview_sign','none')">Disable All</button>
+      </div>
+      <div id="psAlgContainer"></div>
+      <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
+        ARKG algorithms (<code>-65539</code>/<code>-65540</code>/<code>-65541</code>) can be toggled independently of non-ARKG full-message and split ECDSA algorithms.
+      </div>
+    </div>
+
     <div class="card" style="margin-bottom:0">
       <h2>Authenticator State Inspector</h2>
       <div class="kv">
@@ -1386,6 +1718,7 @@ let lastSeq = 0;
 let delayEdited = false;
 let tlEdited = false;
 let lastUsbSig = '';
+let lastAlgSig = '';
 document.getElementById('autoDelay').addEventListener('focus', () => { delayEdited = true; });
 document.getElementById('autoDelay').addEventListener('blur', () => { delayEdited = false; });
 for (const el of document.querySelectorAll('.tl-inp')) {
@@ -1498,7 +1831,12 @@ async function pollStatus() {
 
     const a = s.authenticator;
     document.getElementById('stAaguid').textContent = a.aaguid;
-    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 / 20 algs · ESB exp)`;
+    const credList = (s.algorithms && s.algorithms.credential) || [];
+    const psList = (s.algorithms && s.algorithms.preview_sign) || [];
+    const credOn = credList.filter(x => x.enabled).length;
+    const psOn = psList.filter(x => x.enabled).length;
+    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
+    renderAlgorithms(credList, psList);
     document.getElementById('stRk').textContent = `${a.resident_keys} / ${a.max_resident_keys}`;
     document.getElementById('stPin').textContent = a.pin_set
       ? `Set (retries: ${a.pin_retries_remaining}/${a.max_pin_retries}, minLen: ${a.min_pin_length})`
@@ -1711,6 +2049,111 @@ async function applyCustomVid() {
   const v = document.getElementById('tlCustomVid').value.trim();
   if (!v) return;
   await setVhAllowed(v);
+}
+
+function renderAlgorithms(credList, psList) {
+  const sig = JSON.stringify([credList, psList]);
+  if (sig === lastAlgSig) return;
+  lastAlgSig = sig;
+
+  const credOn = credList.filter(x => x.enabled).length;
+  const credPill = document.getElementById('credAlgCount');
+  credPill.textContent = `${credOn} / ${credList.length}`;
+  credPill.className = 'pill ' + (credOn > 0 ? 'on' : 'off');
+
+  const credTiers = [
+    {
+      key: 'fido',
+      title: 'FIDO Supported',
+      exp: false,
+      subgroups: [
+        ['fido_classical', 'Classical'],
+        ['fido_pq', 'Post-Quantum (ML-DSA)'],
+      ],
+    },
+    {
+      key: 'experimental',
+      title: 'Experimental',
+      exp: true,
+      subgroups: [
+        ['exp_classical', 'Classical (Brainpool)'],
+        ['exp_pq', 'Post-Quantum (FN-DSA & Composite)'],
+      ],
+    },
+  ];
+  const credBox = document.getElementById('credAlgContainer');
+  credBox.innerHTML = '';
+  for (const tier of credTiers) {
+    const tierItems = credList.filter(x => x.tier === tier.key);
+    if (!tierItems.length) continue;
+    const tierOn = tierItems.filter(x => x.enabled).length;
+    const box = document.createElement('div');
+    box.className = 'alg-tier-box' + (tier.exp ? ' exp' : '');
+    const hdr = document.createElement('div');
+    hdr.className = 'alg-tier-hdr';
+    hdr.innerHTML = `<span>${tier.title}</span><span>${tierOn} / ${tierItems.length}</span>`;
+    box.appendChild(hdr);
+    for (const [gKey, gTitle] of tier.subgroups) {
+      const items = tierItems.filter(x => x.group === gKey);
+      if (!items.length) continue;
+      const lbl = document.createElement('div');
+      lbl.className = 'alg-group-lbl';
+      lbl.textContent = gTitle;
+      box.appendChild(lbl);
+      const grid = document.createElement('div');
+      grid.className = 'alg-grid';
+      for (const item of items) {
+        const btn = document.createElement('button');
+        btn.className = 'alg-pill' + (tier.exp ? ' exp' : '') + (item.enabled ? ' on' : '');
+        btn.textContent = `${item.name} (${item.alg})`;
+        btn.title = item.enabled ? 'Click to disable' : 'Click to enable';
+        btn.onclick = () => toggleAlg('credential', item.alg, !item.enabled);
+        grid.appendChild(btn);
+      }
+      box.appendChild(grid);
+    }
+    credBox.appendChild(box);
+  }
+
+  const psOn = psList.filter(x => x.enabled).length;
+  const psPill = document.getElementById('psAlgCount');
+  psPill.textContent = `${psOn} / ${psList.length}`;
+  psPill.className = 'pill ' + (psOn > 0 ? 'on' : 'off');
+
+  const psGroups = [
+    [x => !x.is_arkg && x.group === 'full', 'Non-ARKG — Full-Message ECDSA'],
+    [x => !x.is_arkg && x.group === 'split', 'Non-ARKG — Split ECDSA'],
+    [x => x.is_arkg, 'ARKG — Derived Split ECDSA'],
+  ];
+  const psBox = document.getElementById('psAlgContainer');
+  psBox.innerHTML = '';
+  for (const [pred, gTitle] of psGroups) {
+    const items = psList.filter(pred);
+    if (!items.length) continue;
+    const lbl = document.createElement('div');
+    lbl.className = 'alg-group-lbl';
+    lbl.textContent = gTitle;
+    psBox.appendChild(lbl);
+    const grid = document.createElement('div');
+    grid.className = 'alg-grid';
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.className = 'alg-pill' + (item.is_arkg ? ' arkg' : '') + (item.enabled ? ' on' : '');
+      btn.textContent = `${item.name} (${item.alg})`;
+      btn.title = item.enabled ? 'Click to disable' : 'Click to enable';
+      btn.onclick = () => toggleAlg('preview_sign', item.alg, !item.enabled);
+      grid.appendChild(btn);
+    }
+    psBox.appendChild(grid);
+  }
+}
+
+async function toggleAlg(scope, alg, enable) {
+  await post(`/api/algorithms?scope=${encodeURIComponent(scope)}&alg=${encodeURIComponent(alg)}&enable=${enable ? 'true' : 'false'}`);
+}
+
+async function applyAlgPreset(scope, preset) {
+  await post(`/api/algorithms?scope=${encodeURIComponent(scope)}&preset=${encodeURIComponent(preset)}`);
 }
 
 pollStatus();
