@@ -800,3 +800,138 @@ fn test_fndsa_ccid_make_credential_and_assertion() {
         assert_eq!(extract_byte_string(sig).unwrap().len(), size);
     }
 }
+
+#[test]
+fn test_ccid_cancel_never_creates_persistent_credential_after_reporting_cancel() {
+    let build_rk_make_cred = |rp_id: &str, alg: i64| {
+        let mut req = vec![0x01]; // authenticatorMakeCredential
+        opensk::ctap::cbor_write(
+            cbor_map! {
+                1 => cbor_bytes!(vec![0x33; 32]),
+                2 => cbor_map! { "id" => cbor_text!(rp_id) },
+                3 => cbor_map! { "id" => cbor_bytes!(b"cancel-user".to_vec()), "name" => cbor_text!("cancel") },
+                4 => cbor_array![ cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") } ],
+                7 => cbor_map! { "rk" => sk_cbor::cbor_true!() },
+            },
+            &mut req,
+        )
+        .unwrap();
+        req
+    };
+
+    let mut rig = TestRig::new(UpMode::Auto);
+    rig.power_on();
+    assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+    let mut chan = rig.open_scp(ScpSuite::Scp11bP256, tlv::KEY_LEN_AES128, None);
+
+    // Case 1: Cancel during Auto-UP delay (500ms) must abort cleanly and create 0 resident credentials.
+    rig.control.auto_delay_ms.store(500, Ordering::Relaxed);
+    let mc_auto = build_rk_make_cred("cancel-auto.fidont.test", -7);
+    let capdu1 = chan.wrap_command_apdu(
+        0x80,
+        ins::NFCCTAP_MSG,
+        ctap_iso7816::P1_GETRESPONSE_SUPPORTED,
+        0x00,
+        &mc_auto,
+    );
+    let (b1, s1) = rig.xfr_apdu(&capdu1);
+    let mut r1 = b1;
+    r1.extend_from_slice(&s1.to_be_bytes());
+    let (_, isw1) = chan.unwrap_response_apdu(&r1).unwrap();
+    assert_eq!(isw1, sw::FIDO_KEEPALIVE_UP_NEEDED);
+
+    let cancel1 = chan.wrap_command_apdu(
+        0x80,
+        ins::NFCCTAP_GETRESPONSE,
+        ctap_iso7816::P1_CANCEL,
+        0x00,
+        &[],
+    );
+    let (bc1, sc1) = rig.xfr_apdu(&cancel1);
+    let mut rc1 = bc1;
+    rc1.extend_from_slice(&sc1.to_be_bytes());
+    let (mut resp1, mut isw_c1) = chan.unwrap_response_apdu(&rc1).unwrap();
+    while isw_c1 == sw::FIDO_KEEPALIVE_UP_NEEDED {
+        let poll = chan.wrap_command_apdu(
+            0x80,
+            ins::NFCCTAP_GETRESPONSE,
+            ctap_iso7816::P1_POLL,
+            0x00,
+            &[],
+        );
+        let (bp, sp) = rig.xfr_apdu(&poll);
+        let mut rp = bp;
+        rp.extend_from_slice(&sp.to_be_bytes());
+        (resp1, isw_c1) = chan.unwrap_response_apdu(&rp).unwrap();
+    }
+    assert_eq!(isw_c1, sw::SUCCESS);
+    assert_eq!(
+        resp1,
+        vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8],
+        "Cancel during Auto-UP delay must return CTAP2_ERR_KEEPALIVE_CANCEL (0x2D)"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert_eq!(
+        rig.ctap.lock().unwrap().env().snapshot().resident_keys,
+        0,
+        "Cancelled MakeCredential must not persist any resident credential"
+    );
+
+    // Case 2: Cancel during slow FN-DSA-1024 rk=true keygen after Auto-UP (0ms delay).
+    // The host MUST NEVER receive CTAP2_ERR_KEEPALIVE_CANCEL while a credential is persisted.
+    rig.control.auto_delay_ms.store(0, Ordering::Relaxed);
+    let mc_slow = build_rk_make_cred("cancel-post-up.fidont.test", -60);
+    let capdu2 = chan.wrap_command_apdu(
+        0x80,
+        ins::NFCCTAP_MSG,
+        ctap_iso7816::P1_GETRESPONSE_SUPPORTED,
+        0x00,
+        &mc_slow,
+    );
+    let (b2, s2) = rig.xfr_apdu(&capdu2);
+    let mut r2 = b2;
+    r2.extend_from_slice(&s2.to_be_bytes());
+    let (mut resp2, mut isw2) = chan.unwrap_response_apdu(&r2).unwrap();
+    if isw2 == sw::FIDO_KEEPALIVE_UP_NEEDED {
+        let cancel2 = chan.wrap_command_apdu(
+            0x80,
+            ins::NFCCTAP_GETRESPONSE,
+            ctap_iso7816::P1_CANCEL,
+            0x00,
+            &[],
+        );
+        let (bc2, sc2) = rig.xfr_apdu(&cancel2);
+        let mut rc2 = bc2;
+        rc2.extend_from_slice(&sc2.to_be_bytes());
+        (resp2, isw2) = chan.unwrap_response_apdu(&rc2).unwrap();
+        while isw2 == sw::FIDO_KEEPALIVE_UP_NEEDED {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let poll = chan.wrap_command_apdu(
+                0x80,
+                ins::NFCCTAP_GETRESPONSE,
+                ctap_iso7816::P1_POLL,
+                0x00,
+                &[],
+            );
+            let (bp, sp) = rig.xfr_apdu(&poll);
+            let mut rp = bp;
+            rp.extend_from_slice(&sp.to_be_bytes());
+            (resp2, isw2) = chan.unwrap_response_apdu(&rp).unwrap();
+        }
+    }
+    assert_eq!(isw2, sw::SUCCESS);
+    let rks_after = rig.ctap.lock().unwrap().env().snapshot().resident_keys;
+    if resp2 == vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8] {
+        assert_eq!(
+            rks_after, 0,
+            "Authenticator reported CTAP2_ERR_KEEPALIVE_CANCEL but persisted a resident credential!"
+        );
+    } else {
+        assert_eq!(resp2[0], 0x00, "Non-cancelled MakeCredential must return CTAP2_OK");
+        assert_eq!(rks_after, 1, "Completed MakeCredential must persist exactly 1 resident credential");
+    }
+
+    // Verify a subsequent MakeCredential is NOT poisoned by the prior post-UP cancel.
+    let followup = rig.send_encrypted_ctap(&mut chan, &build_make_cred("after-cancel.fidont.test", -7));
+    assert_eq!(followup[0], 0x00, "Follow-up MakeCredential must not be poisoned by prior cancel");
+}

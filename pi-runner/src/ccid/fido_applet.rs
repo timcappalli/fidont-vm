@@ -71,10 +71,13 @@ impl CtapSmartCardDispatcher {
 
     fn cancel_pending_async(&mut self) {
         if let Some((_, _, rx)) = self.pending_async.take() {
-            if self.control.waiting_for_up.load(Ordering::Relaxed) {
-                self.control.cancel_up("CCID reset/select");
+            self.control.cancel_up("CCID reset/select");
+            let _ = rx.recv();
+            self.control.clear_cancel_decision();
+            if let Ok(mut guard) = self.ctap.try_lock() {
+                let (cred, ps) = guard.env().read_persisted_algorithms();
+                self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
             }
-            let _ = rx.recv_timeout(Duration::from_millis(150));
         }
         self.control.end_up_wait();
     }
@@ -234,6 +237,10 @@ impl CtapSmartCardDispatcher {
 
             // Async / Keepalive polling mode (P1 & 0x80 != 0 per CTAP 2.3 Section 11.3.2)
             if (p1 & ctap_iso7816::P1_GETRESPONSE_SUPPORTED) != 0 {
+                if self.pending_async.is_some() {
+                    self.cancel_pending_async();
+                }
+                self.control.clear_cancel_decision();
                 let ctap_arc = self.ctap.clone();
                 let (tx, rx) = mpsc::channel();
                 let req_bytes = data;
@@ -244,6 +251,7 @@ impl CtapSmartCardDispatcher {
                 let started = Instant::now();
                 match rx.recv_timeout(Duration::from_millis(35)) {
                     Ok(resp) => {
+                        self.control.clear_cancel_decision();
                         if let Ok(mut guard) = self.ctap.try_lock() {
                             let (cred, ps) = guard.env().read_persisted_algorithms();
                             self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
@@ -287,26 +295,39 @@ impl CtapSmartCardDispatcher {
                 return (Vec::new(), sw::CONDITIONS_NOT_SATISFIED);
             };
             if p1 == ctap_iso7816::P1_CANCEL {
-                if self.control.waiting_for_up.load(Ordering::Relaxed) {
-                    self.control.cancel_up("NFCCTAP_GETRESPONSE P1=0x11");
-                }
-                let resp = rx
-                    .recv_timeout(Duration::from_millis(250))
-                    .unwrap_or_else(|_| vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8]);
-                if let Ok(mut guard) = self.ctap.try_lock() {
-                    let (cred, ps) = guard.env().read_persisted_algorithms();
+                self.control.cancel_up("NFCCTAP_GETRESPONSE P1=0x11");
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(resp) => {
+                        self.control.clear_cancel_decision();
+                        if let Ok(mut guard) = self.ctap.try_lock() {
+                            let (cred, ps) = guard.env().read_persisted_algorithms();
                             self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
+                        }
+                        self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
+                        return (resp, sw::SUCCESS);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Never fabricate CTAP2_ERR_KEEPALIVE_CANCEL while the worker is still
+                        // executing (e.g. already past UP in keygen/store write): keep polling
+                        // until the worker finishes and reports its true outcome.
+                        let ka = self.current_keepalive_payload();
+                        self.pending_async = Some((label, started, rx));
+                        return (ka, sw::FIDO_KEEPALIVE_UP_NEEDED);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        self.control.clear_cancel_decision();
+                        return (Vec::new(), sw::INTERNAL_ERROR);
+                    }
                 }
-                self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
-                return (resp, sw::SUCCESS);
             }
             // The host already waited between polls. Do not add a second
             // long wait to its interval, including for encrypted APDUs.
             match rx.recv_timeout(Duration::ZERO) {
                 Ok(resp) => {
+                    self.control.clear_cancel_decision();
                     if let Ok(mut guard) = self.ctap.try_lock() {
                         let (cred, ps) = guard.env().read_persisted_algorithms();
-                            self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
+                        self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
                     }
                     self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
                     return (resp, sw::SUCCESS);

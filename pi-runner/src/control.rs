@@ -693,6 +693,13 @@ impl ControlState {
         guard.take().map(|(d, _)| d)
     }
 
+    pub fn clear_cancel_decision(&self) {
+        let mut guard = self.pending_decision.lock().unwrap();
+        if matches!(*guard, Some((UpDecision::Cancel, _))) {
+            *guard = None;
+        }
+    }
+
     pub fn record_event(&self, msg: &str) {
         *self.last_event.lock().unwrap() = msg.to_string();
         self.push_log(format!("[event] {msg}"));

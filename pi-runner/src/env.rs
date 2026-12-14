@@ -164,6 +164,24 @@ impl UserPresence for PiUserPresence {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(50) as u64);
 
         if self.control.up_mode() == UpMode::Auto {
+            let check_decision = || match self.control.take_up_decision() {
+                Some(UpDecision::Approve) => {
+                    self.control.record_event("UP approved");
+                    Some(Ok((Ok(()), RecvStatus::Timeout)))
+                }
+                Some(UpDecision::Decline) => {
+                    self.control.record_event("UP declined");
+                    Some(Ok((Err(UserPresenceError::Declined), RecvStatus::Timeout)))
+                }
+                Some(UpDecision::Cancel) => {
+                    self.control.record_event("UP cancelled");
+                    Some(Ok((Err(UserPresenceError::Canceled), RecvStatus::Timeout)))
+                }
+                None => None,
+            };
+            if let Some(res) = check_decision() {
+                return res;
+            }
             let configured_ms = self.control.auto_delay_ms.load(Ordering::Relaxed);
             let effective_ms = if self.hid.is_connected() {
                 configured_ms.max(MIN_HID_AUTO_UP_DELAY_MS)
@@ -176,6 +194,9 @@ impl UserPresence for PiUserPresence {
             if Instant::now() < target {
                 let wait_until = target.min(deadline);
                 while Instant::now() < wait_until {
+                    if let Some(res) = check_decision() {
+                        return res;
+                    }
                     let rem_ms = wait_until
                         .saturating_duration_since(Instant::now())
                         .as_millis()
@@ -188,6 +209,9 @@ impl UserPresence for PiUserPresence {
                         std::thread::sleep(Duration::from_millis(rem_ms.max(1) as u64));
                     }
                 }
+            }
+            if let Some(res) = check_decision() {
+                return res;
             }
             if Instant::now() < target {
                 return Ok((Err(UserPresenceError::Timeout), RecvStatus::Timeout));
