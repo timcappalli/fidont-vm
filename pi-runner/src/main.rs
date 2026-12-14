@@ -303,10 +303,34 @@ fn main() {
         .expect("failed to initialize PiEnv / persistent store");
         env.load_persisted_algorithms_into_control();
         ctrl_for_build.update_snapshot(env.snapshot());
-        Ctap::new(env)
+        let mut ctap = Ctap::new(env);
+        if let Ok(info) = ctap.get_info() {
+            ctrl_for_build.update_get_info(info);
+        }
+        ctap
     };
 
     let ctap_shared = Arc::new(Mutex::new(build_ctap()));
+    {
+        let ctap_for_meta = ctap_shared.clone();
+        let ctrl_for_meta = control.clone();
+        control.set_get_info_provider(move || {
+            let mut ctap = ctap_for_meta.try_lock().ok()?;
+            if ctrl_for_meta.algorithms_dirty.swap(false, Ordering::SeqCst) {
+                let cred_disabled = ctrl_for_meta.disabled_cred_algs();
+                let ps_disabled = ctrl_for_meta.disabled_ps_algs();
+                let _ = ctap
+                    .env()
+                    .persist()
+                    .set_disabled_credential_algorithms(&cred_disabled);
+                let _ = ctap
+                    .env()
+                    .persist()
+                    .set_disabled_preview_sign_algorithms(&ps_disabled);
+            }
+            ctap.get_info().ok()
+        });
+    }
 
     // Spawn USB FunctionFS CCID smart-card worker (SCP11b + EXP-GP-KEM + FIDO2 AID A0000006472F0001)
     let _ccid_handle = args.ccid_ffs_dir.clone().map(|ffs_dir| {
@@ -348,6 +372,9 @@ fn main() {
                 .env()
                 .persist()
                 .set_disabled_preview_sign_algorithms(&ps_disabled);
+            if let Ok(info) = ctap.get_info() {
+                control.update_get_info(info);
+            }
         }
 
         if control.packed_attestation_dirty.swap(false, Ordering::SeqCst) {
@@ -361,6 +388,9 @@ fn main() {
                             Ok(()) => {
                                 let _ = cfg.save(&args.store_path);
                                 control.update_snapshot(ctap.env().snapshot());
+                                if let Ok(info) = ctap.get_info() {
+                                    control.update_get_info(info);
+                                }
                                 control.push_log(format!(
                                     "[attestation] Applied non-PQ packed attestation: batch={} / root+leaf={} (leaf={}B, root={}B)",
                                     cfg.batch_key.label(),
@@ -492,7 +522,7 @@ fn main() {
                         }
                     }
                     if !send_failed && first_resp.is_some() {
-                        Some(ctap.env().snapshot())
+                        Some((ctap.env().snapshot(), ctap.get_info().ok()))
                     } else {
                         None
                     }
@@ -524,8 +554,11 @@ fn main() {
                             resp0[4]
                         ));
                     }
-                    if let Some(snap) = snap_opt {
+                    if let Some((snap, info_opt)) = snap_opt {
                         control.update_snapshot(snap);
+                        if let Some(info) = info_opt {
+                            control.update_get_info(info);
+                        }
                     }
                 }
             }

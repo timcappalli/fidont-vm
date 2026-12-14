@@ -22,7 +22,7 @@ name = "fidont-provision-store"
 path = "src/bin/fidont-provision-store.rs"
 
 [dependencies]
-opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "1f44d3cd6f32a7ecb2c823c3d84d7a3483059744", default-features = false, features = [
+opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "cb8268c743e2d2f0de4406b4e1e4f5743da7ac25", default-features = false, features = [
   "std",
   "brainpool",
   "ctap1",
@@ -30,8 +30,8 @@ opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "1f44d3cd6f32a7ec
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "1f44d3cd6f32a7ecb2c823c3d84d7a3483059744" }
-ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "1f44d3cd6f32a7ecb2c823c3d84d7a3483059744", default-features = false, features = ["alloc"] }
+sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "cb8268c743e2d2f0de4406b4e1e4f5743da7ac25" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "cb8268c743e2d2f0de4406b4e1e4f5743da7ac25", default-features = false, features = ["alloc"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 aes = "0.8.4"
 cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }

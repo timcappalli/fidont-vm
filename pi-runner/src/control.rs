@@ -4,6 +4,7 @@
 use crate::attestation::{BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
 use crate::metadata::generate_mds3_metadata_json;
 use crate::touchly::TouchlyManager;
+use opensk::ctap::response::AuthenticatorGetInfoResponse;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
@@ -127,6 +128,8 @@ impl Default for LogRing {
     }
 }
 
+type GetInfoProvider = Box<dyn Fn() -> Option<AuthenticatorGetInfoResponse> + Send + Sync>;
+
 pub struct ControlState {
     up_mode: AtomicU8,
     ccid_policy: AtomicU8,
@@ -152,6 +155,8 @@ pub struct ControlState {
     scp_trust_anchors_json: Mutex<String>,
     gpio_button_info: Mutex<Option<String>>,
     snapshot: Mutex<AuthenticatorSnapshot>,
+    latest_get_info: Mutex<Option<AuthenticatorGetInfoResponse>>,
+    get_info_provider: Mutex<Option<GetInfoProvider>>,
     logs: Mutex<LogRing>,
     boot_instant: Instant,
     gadget_script: PathBuf,
@@ -186,6 +191,8 @@ impl ControlState {
             scp_trust_anchors_json: Mutex::new("{}".to_string()),
             gpio_button_info: Mutex::new(None),
             snapshot: Mutex::new(AuthenticatorSnapshot::default()),
+            latest_get_info: Mutex::new(None),
+            get_info_provider: Mutex::new(None),
             logs: Mutex::new(LogRing::default()),
             boot_instant: Instant::now(),
             gadget_script,
@@ -486,6 +493,17 @@ impl ControlState {
         *self.snapshot.lock().unwrap() = snap;
     }
 
+    pub fn update_get_info(&self, info: AuthenticatorGetInfoResponse) {
+        *self.latest_get_info.lock().unwrap() = Some(info);
+    }
+
+    pub fn set_get_info_provider<F>(&self, provider: F)
+    where
+        F: Fn() -> Option<AuthenticatorGetInfoResponse> + Send + Sync + 'static,
+    {
+        *self.get_info_provider.lock().unwrap() = Some(Box::new(provider));
+    }
+
     pub fn push_log(&self, line: impl Into<String>) {
         let raw = line.into();
         let ts = format_hms_ms();
@@ -727,11 +745,23 @@ impl ControlState {
     }
 
     pub fn mds3_metadata_json(&self) -> String {
-        let snap = self.snapshot.lock().unwrap().clone();
-        let disabled_cred = self.disabled_cred_algs();
-        let disabled_ps = self.disabled_ps_algs();
+        let live = self
+            .get_info_provider
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|f| f());
+        let info = if let Some(fresh) = live {
+            *self.latest_get_info.lock().unwrap() = Some(fresh.clone());
+            Some(fresh)
+        } else {
+            self.latest_get_info.lock().unwrap().clone()
+        };
         let packed_cfg = self.packed_attestation();
-        generate_mds3_metadata_json(&snap, &disabled_cred, &disabled_ps, packed_cfg)
+        match info {
+            Some(ref get_info) => generate_mds3_metadata_json(get_info, packed_cfg),
+            None => "{\"error\":\"authenticator GetInfo not yet initialized\"}".to_string(),
+        }
     }
 
     pub fn status_json(&self) -> String {

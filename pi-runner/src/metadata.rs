@@ -1,12 +1,13 @@
 //! Dynamic FIDO MDS3 MetadataStatement generator & algorithm profile presets.
 //!
-//! Generates a live MDS3 JSON matching:
-//! - Currently enabled credential & `previewSign`/`previewSign7` algorithms
-//! - Live AAGUID and firmware version from `AuthenticatorSnapshot`
-//! - Matching `attestationRootCertificates` (PQ MTC Root CA + active non-PQ Packed Root CA)
+//! OpenSK's `Ctap::get_info()` / `AuthenticatorGetInfoResponse` is the single source of truth
+//! for the entire `authenticatorGetInfo` object as well as the derived top-level MDS3 fields
+//! (`aaguid`, `authenticatorVersion`, `authenticationAlgorithms`, `attestationFormats`,
+//! `userVerificationDetails`, and MTC vs. Packed attestation roots).
 
 use crate::attestation::{PackedAttestationConfig, root_ca_cert_and_subject};
-use crate::control::AuthenticatorSnapshot;
+use opensk::ctap::data_formats::{AuthenticatorTransport, PublicKeyCredentialType};
+use opensk::ctap::response::AuthenticatorGetInfoResponse;
 
 const BASE_MDS3_JSON: &str = include_str!("../../metadata/fidont_mds3_metadata.json");
 
@@ -51,6 +52,32 @@ pub fn preset_disabled_algorithms(preset: &str) -> Option<(Vec<i64>, Vec<i64>)> 
         .filter(|alg| !enabled_creds.contains(alg))
         .collect();
     Some((disabled_creds, Vec::new()))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -139,17 +166,8 @@ fn extract_base_mtc_parts() -> (Option<String>, Option<String>) {
     (mtc_root, mtc_anchors)
 }
 
-fn format_aaguid_uuid(hex_or_uuid: &str) -> (String, String) {
-    let clean: String = hex_or_uuid
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let hex32 = if clean.len() == 32 {
-        clean
-    } else {
-        "deadbeef000000000000deadbeef0000".to_string()
-    };
+fn format_aaguid_uuid(aaguid: &[u8; 16]) -> (String, String) {
+    let hex32 = hex_encode(aaguid);
     let uuid = format!(
         "{}-{}-{}-{}-{}",
         &hex32[0..8],
@@ -161,70 +179,285 @@ fn format_aaguid_uuid(hex_or_uuid: &str) -> (String, String) {
     (uuid, hex32)
 }
 
-/// Generates a complete FIDO MDS3 MetadataStatement JSON string reflecting live authenticator state.
+fn transport_str(t: &AuthenticatorTransport) -> &'static str {
+    match t {
+        AuthenticatorTransport::Usb => "usb",
+        AuthenticatorTransport::Nfc => "nfc",
+        AuthenticatorTransport::Ble => "ble",
+        AuthenticatorTransport::Hybrid => "hybrid",
+        AuthenticatorTransport::Internal => "internal",
+    }
+}
+
+fn cred_type_str(t: &PublicKeyCredentialType) -> &'static str {
+    match t {
+        PublicKeyCredentialType::PublicKey => "public-key",
+        PublicKeyCredentialType::Unknown => "unknown",
+    }
+}
+
+fn mds3_alg_name(cose_alg: i64) -> Option<&'static str> {
+    ALL_CRED_ALGS
+        .iter()
+        .find(|(id, _)| *id == cose_alg)
+        .map(|(_, name)| *name)
+}
+
+fn format_string_array_inline(items: &[String]) -> String {
+    let inner = items
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[ {inner} ]")
+}
+
+fn format_u64_array_inline(items: &[u64]) -> String {
+    let inner = items
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[ {inner} ]")
+}
+
+/// Converts OpenSK's authoritative `AuthenticatorGetInfoResponse` directly into the
+/// FIDO MDS3 `authenticatorGetInfo` JSON object (indented for embedding at 2-space root indent).
+pub fn get_info_to_json(info: &AuthenticatorGetInfoResponse) -> String {
+    let mut fields: Vec<String> = Vec::new();
+
+    // 0x01: versions
+    fields.push(format!(
+        "    \"versions\": {}",
+        format_string_array_inline(&info.versions)
+    ));
+
+    // 0x02: extensions
+    if let Some(exts) = &info.extensions {
+        if exts.is_empty() {
+            fields.push("    \"extensions\": []".to_string());
+        } else {
+            let body = exts
+                .iter()
+                .map(|e| format!("      \"{}\"", json_escape(e)))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            fields.push(format!("    \"extensions\": [\n{body}\n    ]"));
+        }
+    }
+
+    // 0x03: aaguid (16 bytes -> 32 lowercase hex chars)
+    fields.push(format!("    \"aaguid\": \"{}\"", hex_encode(&info.aaguid)));
+
+    // 0x04: options
+    if let Some(opts) = &info.options {
+        if opts.is_empty() {
+            fields.push("    \"options\": {}".to_string());
+        } else {
+            let body = opts
+                .iter()
+                .map(|(k, v)| format!("      \"{}\": {v}", json_escape(k)))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            fields.push(format!("    \"options\": {{\n{body}\n    }}"));
+        }
+    }
+
+    // 0x05: maxMsgSize
+    if let Some(v) = info.max_msg_size {
+        fields.push(format!("    \"maxMsgSize\": {v}"));
+    }
+
+    // 0x06: pinUvAuthProtocols
+    if let Some(protos) = &info.pin_protocols {
+        fields.push(format!(
+            "    \"pinUvAuthProtocols\": {}",
+            format_u64_array_inline(protos)
+        ));
+    }
+
+    // 0x07: maxCredentialCountInList
+    if let Some(v) = info.max_credential_count_in_list {
+        fields.push(format!("    \"maxCredentialCountInList\": {v}"));
+    }
+
+    // 0x08: maxCredentialIdLength
+    if let Some(v) = info.max_credential_id_length {
+        fields.push(format!("    \"maxCredentialIdLength\": {v}"));
+    }
+
+    // 0x09: transports
+    if let Some(transports) = &info.transports {
+        let names: Vec<String> = transports
+            .iter()
+            .map(|t| transport_str(t).to_string())
+            .collect();
+        fields.push(format!(
+            "    \"transports\": {}",
+            format_string_array_inline(&names)
+        ));
+    }
+
+    // 0x0A: algorithms
+    if let Some(algs) = &info.algorithms {
+        if algs.is_empty() {
+            fields.push("    \"algorithms\": []".to_string());
+        } else {
+            let body = algs
+                .iter()
+                .map(|p| {
+                    format!(
+                        "      {{\n        \"type\": \"{}\",\n        \"alg\": {}\n      }}",
+                        cred_type_str(&p.cred_type),
+                        p.alg as i64
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n");
+            fields.push(format!("    \"algorithms\": [\n{body}\n    ]"));
+        }
+    }
+
+    // 0x0B: maxSerializedLargeBlobArray
+    if let Some(v) = info.max_serialized_large_blob_array {
+        fields.push(format!("    \"maxSerializedLargeBlobArray\": {v}"));
+    }
+
+    // 0x0C: forcePINChange
+    if let Some(v) = info.force_pin_change {
+        fields.push(format!("    \"forcePINChange\": {v}"));
+    }
+
+    // 0x0D: minPINLength
+    fields.push(format!("    \"minPINLength\": {}", info.min_pin_length));
+
+    // 0x0E: firmwareVersion
+    if let Some(v) = info.firmware_version {
+        fields.push(format!("    \"firmwareVersion\": {v}"));
+    }
+
+    // 0x0F: maxCredBlobLength
+    if let Some(v) = info.max_cred_blob_length {
+        fields.push(format!("    \"maxCredBlobLength\": {v}"));
+    }
+
+    // 0x10: maxRPIDsForSetMinPINLength
+    if let Some(v) = info.max_rp_ids_for_set_min_pin_length {
+        fields.push(format!("    \"maxRPIDsForSetMinPINLength\": {v}"));
+    }
+
+    // 0x11: preferredPlatformUvAttempts
+    if let Some(v) = info.preferred_platform_uv_attempts {
+        fields.push(format!("    \"preferredPlatformUvAttempts\": {v}"));
+    }
+
+    // 0x12: uvModality
+    if let Some(v) = info.uv_modality {
+        fields.push(format!("    \"uvModality\": {v}"));
+    }
+
+    // 0x13: certifications
+    if let Some(certs) = &info.certifications {
+        if certs.is_empty() {
+            fields.push("    \"certifications\": {}".to_string());
+        } else {
+            let body = certs
+                .iter()
+                .map(|(k, v)| format!("      \"{}\": {v}", json_escape(k)))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            fields.push(format!("    \"certifications\": {{\n{body}\n    }}"));
+        }
+    }
+
+    // 0x14: remainingDiscoverableCredentials
+    if let Some(v) = info.remaining_discoverable_credentials {
+        fields.push(format!("    \"remainingDiscoverableCredentials\": {v}"));
+    }
+
+    // 0x16: attestationFormats
+    if let Some(fmts) = &info.attestation_formats {
+        fields.push(format!(
+            "    \"attestationFormats\": {}",
+            format_string_array_inline(fmts)
+        ));
+    }
+
+    // 0x19: encIdentifier (32-byte bstr -> 64 lowercase hex chars)
+    if let Some(bytes) = &info.enc_identifier {
+        fields.push(format!("    \"encIdentifier\": \"{}\"", hex_encode(bytes)));
+    }
+
+    // 0x1E: encCredStoreState (32-byte bstr -> 64 lowercase hex chars)
+    if let Some(bytes) = &info.enc_cred_store_state {
+        fields.push(format!(
+            "    \"encCredStoreState\": \"{}\"",
+            hex_encode(bytes)
+        ));
+    }
+
+    // 0x1F: authenticatorConfigCommands
+    if let Some(cmds) = &info.authenticator_config_commands {
+        fields.push(format!(
+            "    \"authenticatorConfigCommands\": {}",
+            format_u64_array_inline(cmds)
+        ));
+    }
+
+    format!("{{\n{}\n  }}", fields.join(",\n"))
+}
+
+/// Generates a complete FIDO MDS3 MetadataStatement JSON string derived directly from
+/// OpenSK's authoritative `AuthenticatorGetInfoResponse` and active attestation config.
 pub fn generate_mds3_metadata_json(
-    snapshot: &AuthenticatorSnapshot,
-    disabled_cred_algs: &[i64],
-    disabled_ps_algs: &[i64],
+    info: &AuthenticatorGetInfoResponse,
     packed_cfg: PackedAttestationConfig,
 ) -> String {
-    let (aaguid_uuid, aaguid_hex) = format_aaguid_uuid(&snapshot.aaguid);
-    let fw_version = snapshot.firmware_version;
+    let (aaguid_uuid, _) = format_aaguid_uuid(&info.aaguid);
+    let fw_version = info.firmware_version.unwrap_or(0);
 
-    let enabled_creds: Vec<(i64, &str)> = ALL_CRED_ALGS
+    let auth_alg_names: Vec<&str> = info
+        .algorithms
+        .as_deref()
+        .unwrap_or(&[])
         .iter()
-        .copied()
-        .filter(|(alg, _)| !disabled_cred_algs.contains(alg))
+        .filter_map(|p| mds3_alg_name(p.alg as i64))
         .collect();
-
-    let auth_algs_json = enabled_creds
+    let auth_algs_json = auth_alg_names
         .iter()
-        .map(|(_, name)| format!("    \"{name}\""))
+        .map(|name| format!("    \"{name}\""))
         .collect::<Vec<_>>()
         .join(",\n");
 
-    let getinfo_algs_json = enabled_creds
+    let att_formats: Vec<String> = info
+        .attestation_formats
+        .clone()
+        .unwrap_or_else(|| vec!["packed".to_string()]);
+    let supports_mtc = att_formats.iter().any(|f| f == "mtc");
+    let supports_packed = att_formats.iter().any(|f| f == "packed");
+    let top_att_formats_json = att_formats
         .iter()
-        .map(|(alg, _)| {
-            format!("      {{\n        \"type\": \"public-key\",\n        \"alg\": {alg}\n      }}")
-        })
+        .map(|f| format!("    \"{}\"", json_escape(f)))
         .collect::<Vec<_>>()
         .join(",\n");
 
-    let any_ps_enabled = ALL_PREVIEW_SIGN_ALGS
-        .iter()
-        .any(|a| !disabled_ps_algs.contains(a));
-
-    let mut extensions = vec![
-        "hmac-secret",
-        "hmac-secret-mc",
-        "credProtect",
-        "minPinLength",
-        "credBlob",
-        "largeBlobKey",
-        "thirdPartyPayment",
-    ];
-    if any_ps_enabled {
-        extensions.push("previewSign");
-        extensions.push("previewSign7");
-    }
-    extensions.push("mtc-debug");
-    let extensions_json = extensions
-        .iter()
-        .map(|e| format!("      \"{e}\""))
-        .collect::<Vec<_>>()
-        .join(",\n");
-
-    // Attestation Root Certificates: [ML-DSA-87 MTC Root CA, active Classical Packed Root CA]
-    let (mtc_root_opt, mtc_anchors_opt) = extract_base_mtc_parts();
-    let (packed_root_der, _) = root_ca_cert_and_subject(packed_cfg.cert_sig);
-    let packed_root_b64 = base64_encode(&packed_root_der);
+    // Attestation Root Certificates: include MTC Root CA + mtcTrustAnchors only when MTC is provisioned,
+    // plus the active non-PQ Packed Root CA when packed attestation is supported.
+    let (mtc_root_opt, mtc_anchors_opt) = if supports_mtc {
+        extract_base_mtc_parts()
+    } else {
+        (None, None)
+    };
     let mut roots: Vec<String> = Vec::new();
     if let Some(mtc_root) = mtc_root_opt {
         roots.push(mtc_root);
     }
-    if !roots.contains(&packed_root_b64) {
-        roots.push(packed_root_b64);
+    if supports_packed {
+        let (packed_root_der, _) = root_ca_cert_and_subject(packed_cfg.cert_sig);
+        let packed_root_b64 = base64_encode(&packed_root_der);
+        if !roots.contains(&packed_root_b64) {
+            roots.push(packed_root_b64);
+        }
     }
     let roots_json = roots
         .iter()
@@ -237,16 +470,56 @@ pub fn generate_mds3_metadata_json(
         None => String::new(),
     };
 
-    let remaining_rk = snapshot
-        .max_resident_keys
-        .saturating_sub(snapshot.resident_keys);
-    let min_pin = snapshot.min_pin_length.max(4);
+    let min_pin = info.min_pin_length.max(4);
+    let always_uv = info
+        .options
+        .as_deref()
+        .and_then(|opts| opts.iter().find(|(k, _)| k == "alwaysUv").map(|(_, v)| *v))
+        .unwrap_or(false);
+
+    let uv_details_json = if always_uv {
+        format!(
+            r#"    [
+      {{ "userVerificationMethod": "presence_internal" }},
+      {{
+        "userVerificationMethod": "passcode_external",
+        "caDesc": {{ "base": 10, "minLength": {min_pin}, "maxRetries": 8, "blockSlowdown": 0 }}
+      }}
+    ],
+    [
+      {{
+        "userVerificationMethod": "passcode_external",
+        "caDesc": {{ "base": 10, "minLength": {min_pin}, "maxRetries": 8, "blockSlowdown": 0 }}
+      }}
+    ]"#
+        )
+    } else {
+        format!(
+            r#"    [
+      {{ "userVerificationMethod": "presence_internal" }},
+      {{
+        "userVerificationMethod": "passcode_external",
+        "caDesc": {{ "base": 10, "minLength": {min_pin}, "maxRetries": 8, "blockSlowdown": 0 }}
+      }}
+    ],
+    [ {{ "userVerificationMethod": "presence_internal" }} ],
+    [ {{ "userVerificationMethod": "none" }} ],
+    [
+      {{
+        "userVerificationMethod": "passcode_external",
+        "caDesc": {{ "base": 10, "minLength": {min_pin}, "maxRetries": 8, "blockSlowdown": 0 }}
+      }}
+    ]"#
+        )
+    };
+
     let desc = format!(
         "Fidont Post-Quantum Authenticator (Packed Batch: {} / Root+Leaf: {}, {} algorithms enabled)",
         packed_cfg.batch_key.label(),
         packed_cfg.cert_sig.label(),
-        enabled_creds.len()
+        auth_alg_names.len()
     );
+    let get_info_json = get_info_to_json(info);
 
     format!(
         r#"{{
@@ -274,25 +547,10 @@ pub fn generate_mds3_metadata_json(
     "basic_surrogate"
   ],
   "attestationFormats": [
-    "mtc",
-    "packed"
+{top_att_formats_json}
   ],
   "userVerificationDetails": [
-    [
-      {{ "userVerificationMethod": "presence_internal" }},
-      {{
-        "userVerificationMethod": "passcode_external",
-        "caDesc": {{ "base": 10, "minLength": {min_pin}, "maxRetries": 8, "blockSlowdown": 0 }}
-      }}
-    ],
-    [ {{ "userVerificationMethod": "presence_internal" }} ],
-    [ {{ "userVerificationMethod": "none" }} ],
-    [
-      {{
-        "userVerificationMethod": "passcode_external",
-        "caDesc": {{ "base": 10, "minLength": {min_pin}, "maxRetries": 8, "blockSlowdown": 0 }}
-      }}
-    ]
+{uv_details_json}
   ],
   "keyProtection": [ "hardware" ],
   "matcherProtection": [ "on_chip" ],
@@ -302,50 +560,9 @@ pub fn generate_mds3_metadata_json(
   "attestationRootCertificates": [
 {roots_json}
   ],
-{mtc_anchors_section}  "authenticatorGetInfo": {{
-    "versions": [ "U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3" ],
-    "extensions": [
-{extensions_json}
-    ],
-    "aaguid": "{aaguid_hex}",
-    "options": {{
-      "rk": true,
-      "up": true,
-      "uvAcfg": true,
-      "alwaysUv": false,
-      "credMgmt": true,
-      "authnrCfg": true,
-      "clientPin": {client_pin},
-      "largeBlobs": true,
-      "pinUvAuthToken": true,
-      "setMinPINLength": true,
-      "makeCredUvNotRqd": true,
-      "ep": {ep},
-      "perCredMgmtRO": true
-    }},
-    "maxMsgSize": 16384,
-    "pinUvAuthProtocols": [ 2, 1 ],
-    "maxCredentialIdLength": 241,
-    "transports": [ "usb" ],
-    "algorithms": [
-{getinfo_algs_json}
-    ],
-    "maxSerializedLargeBlobArray": 2048,
-    "forcePINChange": false,
-    "minPINLength": {min_pin},
-    "maxCredBlobLength": 32,
-    "maxRPIDsForSetMinPINLength": 8,
-    "remainingDiscoverableCredentials": {remaining_rk},
-    "attestationFormats": [ "mtc", "packed" ],
-    "authenticatorConfigCommands": [ 1, 2, 3 ],
-    "encIdentifier": "",
-    "encCredStoreState": "",
-    "firmwareVersion": {fw_version}
-  }}
+{mtc_anchors_section}  "authenticatorGetInfo": {get_info_json}
 }}
-"#,
-        client_pin = snapshot.pin_set,
-        ep = snapshot.enterprise_enabled,
+"#
     )
 }
 
@@ -353,28 +570,297 @@ pub fn generate_mds3_metadata_json(
 mod tests {
     use super::*;
     use crate::attestation::{BatchKeyAlg, CertSigAlg};
+    use opensk::Ctap;
+    use opensk::api::persist::{Attestation, AttestationId, Persist};
+    use opensk::ctap::data_formats::{
+        extract_array, extract_bool, extract_byte_string, extract_map, extract_text_string,
+        extract_unsigned,
+    };
+    use opensk::ctap::{cbor_read, cbor_write};
+    use opensk::env::Env;
+    use opensk::env::test::TestEnv;
+    use sk_cbor::Value as CborValue;
+
+    /// Calls OpenSK's real CTAP `authenticatorGetInfo` (`0x04`) and decodes the CBOR map.
+    fn cbor_get_info_map(ctap: &mut Ctap<TestEnv>) -> Vec<(u64, CborValue)> {
+        let raw = ctap.process_apdu_cbor(&[0x04]);
+        assert_eq!(raw[0], 0x00, "CTAP authenticatorGetInfo must succeed");
+        let val = cbor_read(&raw[1..]).expect("valid CBOR in GetInfo response");
+        extract_map(val)
+            .expect("expected CBOR map")
+            .into_iter()
+            .map(|(k, v)| (extract_unsigned(k).expect("unsigned map key"), v))
+            .collect()
+    }
+
+    fn cbor_take(map: &mut Vec<(u64, CborValue)>, key: u64) -> Option<CborValue> {
+        map.iter()
+            .position(|(k, _)| *k == key)
+            .map(|idx| map.remove(idx).1)
+    }
+
+    fn cbor_text_vec(val: CborValue) -> Vec<String> {
+        extract_array(val)
+            .expect("expected CBOR array")
+            .into_iter()
+            .map(|v| extract_text_string(v).expect("expected text string"))
+            .collect()
+    }
+
+    fn cbor_u64_vec(val: CborValue) -> Vec<u64> {
+        extract_array(val)
+            .expect("expected CBOR array")
+            .into_iter()
+            .map(|v| extract_unsigned(v).expect("expected unsigned int"))
+            .collect()
+    }
+
+    fn cbor_options_map(val: CborValue) -> Vec<(String, bool)> {
+        extract_map(val)
+            .expect("expected options map")
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    extract_text_string(k).expect("option key"),
+                    extract_bool(v).expect("option bool"),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_cbor_matches_metadata(ctap: &mut Ctap<TestEnv>, cfg: PackedAttestationConfig) {
+        let mut cbor_map = cbor_get_info_map(ctap);
+        let info = ctap.get_info().expect("get_info must succeed");
+        let json = generate_mds3_metadata_json(&info, cfg);
+        let get_info_start = json
+            .find("\"authenticatorGetInfo\":")
+            .expect("authenticatorGetInfo present");
+        let get_info_section = &json[get_info_start..];
+
+        // 0x01 versions
+        let versions = cbor_text_vec(cbor_take(&mut cbor_map, 0x01).unwrap());
+        assert_eq!(info.versions, versions);
+        for v in &versions {
+            assert!(get_info_section.contains(&format!("\"{v}\"")));
+        }
+        if !versions.iter().any(|v| v == "U2F_V2") {
+            assert!(!get_info_section.contains("\"U2F_V2\""));
+        }
+
+        // 0x02 extensions
+        let exts = cbor_text_vec(cbor_take(&mut cbor_map, 0x02).unwrap());
+        assert_eq!(info.extensions.as_deref().unwrap(), exts.as_slice());
+        assert_eq!(
+            get_info_section.contains("\"mtc-debug\""),
+            exts.iter().any(|e| e == "mtc-debug")
+        );
+        assert_eq!(
+            get_info_section.contains("\"previewSign\""),
+            exts.iter().any(|e| e == "previewSign")
+        );
+        assert_eq!(
+            get_info_section.contains("\"previewSign7\""),
+            exts.iter().any(|e| e == "previewSign7")
+        );
+
+        // 0x04 options (every key/value and absence of "ep" when absent in CBOR)
+        let opts = cbor_options_map(cbor_take(&mut cbor_map, 0x04).unwrap());
+        for (k, v) in &opts {
+            assert!(
+                get_info_section.contains(&format!("\"{k}\": {v}")),
+                "missing option {k}: {v} in {get_info_section}"
+            );
+        }
+        if !opts.iter().any(|(k, _)| k == "ep") {
+            assert!(
+                !get_info_section.contains("\"ep\":"),
+                "ep must be absent when absent from CBOR GetInfo"
+            );
+        }
+
+        // 0x0C forcePINChange
+        if let Some(val) = cbor_take(&mut cbor_map, 0x0C) {
+            let expected = extract_bool(val).expect("bool forcePINChange");
+            assert!(get_info_section.contains(&format!("\"forcePINChange\": {expected}")));
+        }
+
+        // 0x16 attestationFormats
+        let fmts = cbor_text_vec(cbor_take(&mut cbor_map, 0x16).unwrap());
+        assert_eq!(info.attestation_formats.as_deref().unwrap(), fmts.as_slice());
+        assert_eq!(
+            get_info_section.contains("\"mtc\""),
+            fmts.iter().any(|f| f == "mtc")
+        );
+
+        // 0x19 encIdentifier & 0x1E encCredStoreState: 32 bytes -> 64 hex chars (non-empty)
+        let enc_id_bytes = extract_byte_string(cbor_take(&mut cbor_map, 0x19).unwrap()).unwrap();
+        assert_eq!(enc_id_bytes.len(), 32);
+        assert!(!get_info_section.contains("\"encIdentifier\": \"\""));
+        let expected_hex = hex_encode(info.enc_identifier.as_ref().unwrap());
+        assert_eq!(expected_hex.len(), 64);
+        assert!(get_info_section.contains(&format!("\"encIdentifier\": \"{expected_hex}\"")));
+
+        let enc_state_bytes =
+            extract_byte_string(cbor_take(&mut cbor_map, 0x1E).unwrap()).unwrap();
+        assert_eq!(enc_state_bytes.len(), 32);
+        assert!(!get_info_section.contains("\"encCredStoreState\": \"\""));
+        let expected_state_hex = hex_encode(info.enc_cred_store_state.as_ref().unwrap());
+        assert_eq!(expected_state_hex.len(), 64);
+        assert!(
+            get_info_section.contains(&format!("\"encCredStoreState\": \"{expected_state_hex}\""))
+        );
+
+        // 0x1F authenticatorConfigCommands
+        let cmds = cbor_u64_vec(cbor_take(&mut cbor_map, 0x1F).unwrap());
+        assert_eq!(
+            info.authenticator_config_commands.as_deref().unwrap(),
+            cmds.as_slice()
+        );
+        assert!(get_info_section.contains(&format!(
+            "\"authenticatorConfigCommands\": {}",
+            format_u64_array_inline(&cmds)
+        )));
+    }
+
+    #[test]
+    fn test_mds3_get_info_parity_default_unprovisioned() {
+        let mut ctap = Ctap::new(TestEnv::default());
+        let cfg = PackedAttestationConfig::default();
+        assert_cbor_matches_metadata(&mut ctap, cfg);
+
+        let info = ctap.get_info().unwrap();
+        let json = generate_mds3_metadata_json(&info, cfg);
+        // Without MTC or enterprise provisioning:
+        assert!(!json.contains("\"ep\":"));
+        assert!(json.contains("\"authenticatorConfigCommands\": [ 2, 3 ]"));
+        assert!(json.contains("\"attestationFormats\": [ \"packed\" ]"));
+        assert!(!json.contains("\"mtc-debug\""));
+        assert!(!json.contains("\"mtcTrustAnchors\""));
+    }
+
+    #[test]
+    fn test_mds3_get_info_parity_always_uv_and_force_pin_change() {
+        let mut ctap = Ctap::new(TestEnv::default());
+        ctap.env().persist().toggle_always_uv().unwrap();
+        ctap.env().persist().force_pin_change().unwrap();
+
+        let cfg = PackedAttestationConfig::default();
+        assert_cbor_matches_metadata(&mut ctap, cfg);
+
+        let info = ctap.get_info().unwrap();
+        let json = generate_mds3_metadata_json(&info, cfg);
+        assert!(json.contains("\"alwaysUv\": true"));
+        assert!(json.contains("\"makeCredUvNotRqd\": false"));
+        assert!(json.contains("\"forcePINChange\": true"));
+        assert!(!json.contains("\"U2F_V2\""));
+        assert!(!json.contains("\"userVerificationMethod\": \"none\""));
+    }
+
+    #[test]
+    fn test_mds3_get_info_parity_enterprise_and_disabled_preview_sign() {
+        let mut ctap = Ctap::new(TestEnv::default());
+        // Provision an enterprise attestation cert so `ep` and config command 1 appear.
+        ctap.env()
+            .persist()
+            .set_attestation(
+                AttestationId::Enterprise,
+                Some(&Attestation {
+                    wrapped_private_key: vec![0x11; 32],
+                    certificate: vec![0x30, 0x82, 0x00, 0x04, 0x05, 0x00],
+                }),
+            )
+            .unwrap();
+        // Disable all previewSign algorithms.
+        ctap.env()
+            .persist()
+            .set_disabled_preview_sign_algorithms(ALL_PREVIEW_SIGN_ALGS)
+            .unwrap();
+
+        let cfg = PackedAttestationConfig::default();
+        assert_cbor_matches_metadata(&mut ctap, cfg);
+
+        let info = ctap.get_info().unwrap();
+        let json = generate_mds3_metadata_json(&info, cfg);
+        assert!(json.contains("\"ep\": false"));
+        assert!(json.contains("\"authenticatorConfigCommands\": [ 1, 2, 3 ]"));
+        assert!(json.contains("\"previewSign\""));
+        assert!(json.contains("\"previewSign7\""));
+    }
+
+    #[test]
+    fn test_mds3_get_info_parity_mtc_provisioned() {
+        let mut ctap = Ctap::new(TestEnv::default());
+        let mut mtc_cbor = Vec::new();
+        cbor_write(
+            CborValue::map(vec![
+                (
+                    CborValue::text_string("fmt".to_string()),
+                    CborValue::text_string("mtc".to_string()),
+                ),
+                (
+                    CborValue::text_string("mtcCert".to_string()),
+                    CborValue::map(vec![
+                        (
+                            CborValue::text_string("caId".to_string()),
+                            CborValue::byte_string(vec![0xAA; 16]),
+                        ),
+                        (
+                            CborValue::text_string("serial".to_string()),
+                            CborValue::unsigned(1),
+                        ),
+                    ]),
+                ),
+            ]),
+            &mut mtc_cbor,
+        )
+        .unwrap();
+        ctap.env()
+            .persist()
+            .set_attestation(
+                AttestationId::Batch,
+                Some(&Attestation {
+                    wrapped_private_key: vec![0x22; 32],
+                    certificate: mtc_cbor,
+                }),
+            )
+            .unwrap();
+
+        let cfg = PackedAttestationConfig::default();
+        assert_cbor_matches_metadata(&mut ctap, cfg);
+
+        let info = ctap.get_info().unwrap();
+        let json = generate_mds3_metadata_json(&info, cfg);
+        assert!(json.contains("\"attestationFormats\": [ \"mtc\", \"packed\" ]"));
+        assert!(json.contains("\"mtc-debug\""));
+        assert!(json.contains("\"mtcTrustAnchors\""));
+    }
 
     #[test]
     fn test_dynamic_mds3_metadata_filters_algorithms_and_updates_roots() {
-        let mut snap = AuthenticatorSnapshot::default();
-        snap.aaguid = "11223344556677889900aabbccddeeff".to_string();
-        snap.firmware_version = 512;
-
+        let mut ctap = Ctap::new(TestEnv::default());
         let (disabled_c, disabled_ps) = preset_disabled_algorithms("pq").unwrap();
+        ctap.env()
+            .persist()
+            .set_disabled_credential_algorithms(&disabled_c)
+            .unwrap();
+        ctap.env()
+            .persist()
+            .set_disabled_preview_sign_algorithms(&disabled_ps)
+            .unwrap();
+
         let cfg = PackedAttestationConfig {
             batch_key: BatchKeyAlg::MlDsa65,
             cert_sig: CertSigAlg::P384,
         };
-        let json = generate_mds3_metadata_json(&snap, &disabled_c, &disabled_ps, cfg);
-        assert!(json.contains("\"aaguid\": \"11223344-5566-7788-9900-aabbccddeeff\""));
-        assert!(json.contains("\"authenticatorVersion\": 512"));
-        assert!(json.contains("\"firmwareVersion\": 512"));
+        assert_cbor_matches_metadata(&mut ctap, cfg);
+
+        let info = ctap.get_info().unwrap();
+        let json = generate_mds3_metadata_json(&info, cfg);
         assert!(json.contains("\"mldsa44_mldsa_raw\""));
         assert!(json.contains("\"mldsa65_mldsa_raw\""));
         assert!(json.contains("\"mldsa87_mldsa_raw\""));
         assert!(!json.contains("\"secp256r1_ecdsa_sha256_raw\""));
         assert!(!json.contains("\"fndsa512_fndsa_raw\""));
         assert!(json.contains("\"attestationRootCertificates\""));
-        assert!(json.contains("\"mtcTrustAnchors\""));
     }
 }
