@@ -229,6 +229,47 @@ fn describe_ctaphid_init_frame(pkt: &[u8; 64]) -> Option<String> {
     }
 }
 
+/// Single authoritative persistence path for enabled/disabled algorithm configuration.
+/// Clears the pending revision ONLY after both credential and previewSign writes succeed;
+/// on failure, rolls `ControlState` back to the persisted store state and propagates the error.
+fn persist_pending_algorithms(
+    ctap: &mut Ctap<PiEnv>,
+    control: &ControlState,
+) -> Result<(), String> {
+    let Some(target_rev) = control.pending_algorithms_revision() else {
+        return Ok(());
+    };
+    let cred_disabled = control.disabled_cred_algs();
+    let ps_disabled = control.disabled_ps_algs();
+
+    let res = ctap
+        .env()
+        .persist()
+        .set_disabled_credential_algorithms(&cred_disabled)
+        .map_err(|e| format!("Failed to persist credential algorithms: {e:?}"))
+        .and_then(|()| {
+            ctap.env()
+                .persist()
+                .set_disabled_preview_sign_algorithms(&ps_disabled)
+                .map_err(|e| format!("Failed to persist previewSign algorithms: {e:?}"))
+        });
+
+    match res {
+        Ok(()) => {
+            control.mark_algorithms_persisted(target_rev);
+            if let Ok(info) = ctap.get_info() {
+                control.update_get_info(info);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            ctap.env().load_persisted_algorithms_into_control();
+            control.push_log(format!("[algorithms] {err}"));
+            Err(err)
+        }
+    }
+}
+
 fn main() {
     let args = parse_args();
     let control = Arc::new(ControlState::new(
@@ -311,24 +352,28 @@ fn main() {
     };
 
     let ctap_shared = Arc::new(Mutex::new(build_ctap()));
+
+    // Read-only metadata provider: never mutates persistent storage during GET /api/metadata.
     {
         let ctap_for_meta = ctap_shared.clone();
-        let ctrl_for_meta = control.clone();
         control.set_get_info_provider(move || {
             let mut ctap = ctap_for_meta.try_lock().ok()?;
-            if ctrl_for_meta.algorithms_dirty.swap(false, Ordering::SeqCst) {
-                let cred_disabled = ctrl_for_meta.disabled_cred_algs();
-                let ps_disabled = ctrl_for_meta.disabled_ps_algs();
-                let _ = ctap
-                    .env()
-                    .persist()
-                    .set_disabled_credential_algorithms(&cred_disabled);
-                let _ = ctap
-                    .env()
-                    .persist()
-                    .set_disabled_preview_sign_algorithms(&ps_disabled);
-            }
             ctap.get_info().ok()
+        });
+    }
+
+    // Immediate non-blocking persistence hook for POST /api/algorithms: if CTAP is idle,
+    // writes to flash synchronously and propagates any storage error to the HTTP caller.
+    // If CTAP is busy (e.g. waiting for touch), leaves the pending revision for the main loop.
+    {
+        let ctap_for_persist = ctap_shared.clone();
+        let ctrl_for_persist = control.clone();
+        control.set_persist_algorithms_fn(move || {
+            if let Ok(mut ctap) = ctap_for_persist.try_lock() {
+                persist_pending_algorithms(&mut ctap, &ctrl_for_persist)
+            } else {
+                Ok(())
+            }
         });
     }
 
@@ -360,21 +405,9 @@ fn main() {
     let mut active_req_desc: Option<(String, Instant)> = None;
 
     loop {
-        if control.algorithms_dirty.swap(false, Ordering::SeqCst) {
-            let cred_disabled = control.disabled_cred_algs();
-            let ps_disabled = control.disabled_ps_algs();
+        if control.has_pending_algorithms() {
             let mut ctap = ctap_shared.lock().unwrap();
-            let _ = ctap
-                .env()
-                .persist()
-                .set_disabled_credential_algorithms(&cred_disabled);
-            let _ = ctap
-                .env()
-                .persist()
-                .set_disabled_preview_sign_algorithms(&ps_disabled);
-            if let Ok(info) = ctap.get_info() {
-                control.update_get_info(info);
-            }
+            let _ = persist_pending_algorithms(&mut ctap, &control);
         }
 
         if control.packed_attestation_dirty.swap(false, Ordering::SeqCst) {

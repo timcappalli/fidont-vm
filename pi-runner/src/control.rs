@@ -141,6 +141,7 @@ impl Drop for CcidReleaseGuard<'_> {
 }
 
 type GetInfoProvider = Box<dyn Fn() -> Option<AuthenticatorGetInfoResponse> + Send + Sync>;
+type PersistAlgorithmsFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 pub struct ControlState {
     up_mode: AtomicU8,
@@ -158,7 +159,8 @@ pub struct ControlState {
     pub ccid_fds_open: AtomicBool,
     pub cold_boot_requested: AtomicBool,
     pub factory_reset_requested: AtomicBool,
-    pub algorithms_dirty: AtomicBool,
+    algorithms_revision: AtomicU64,
+    algorithms_persisted_revision: AtomicU64,
     pub packed_attestation_dirty: AtomicBool,
     disabled_cred_algs: Mutex<Vec<i64>>,
     disabled_ps_algs: Mutex<Vec<i64>>,
@@ -171,6 +173,7 @@ pub struct ControlState {
     snapshot: Mutex<AuthenticatorSnapshot>,
     latest_get_info: Mutex<Option<AuthenticatorGetInfoResponse>>,
     get_info_provider: Mutex<Option<GetInfoProvider>>,
+    persist_algorithms_fn: Mutex<Option<PersistAlgorithmsFn>>,
     logs: Mutex<LogRing>,
     boot_instant: Instant,
     gadget_script: PathBuf,
@@ -196,7 +199,8 @@ impl ControlState {
             ccid_fds_open: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
             factory_reset_requested: AtomicBool::new(false),
-            algorithms_dirty: AtomicBool::new(false),
+            algorithms_revision: AtomicU64::new(0),
+            algorithms_persisted_revision: AtomicU64::new(0),
             packed_attestation_dirty: AtomicBool::new(false),
             disabled_cred_algs: Mutex::new(Vec::new()),
             disabled_ps_algs: Mutex::new(Vec::new()),
@@ -209,6 +213,7 @@ impl ControlState {
             snapshot: Mutex::new(AuthenticatorSnapshot::default()),
             latest_get_info: Mutex::new(None),
             get_info_provider: Mutex::new(None),
+            persist_algorithms_fn: Mutex::new(None),
             logs: Mutex::new(LogRing::default()),
             boot_instant: Instant::now(),
             gadget_script,
@@ -227,7 +232,42 @@ impl ControlState {
     pub fn sync_algorithms_from_store(&self, cred: Vec<i64>, ps: Vec<i64>) {
         *self.disabled_cred_algs.lock().unwrap() = cred;
         *self.disabled_ps_algs.lock().unwrap() = ps;
-        self.algorithms_dirty.store(false, Ordering::SeqCst);
+        let rev = self.algorithms_revision.load(Ordering::SeqCst);
+        self.algorithms_persisted_revision.store(rev, Ordering::SeqCst);
+    }
+
+    pub fn mark_algorithms_pending(&self) {
+        self.algorithms_revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn pending_algorithms_revision(&self) -> Option<u64> {
+        let rev = self.algorithms_revision.load(Ordering::SeqCst);
+        let persisted = self.algorithms_persisted_revision.load(Ordering::SeqCst);
+        if rev != persisted { Some(rev) } else { None }
+    }
+
+    pub fn has_pending_algorithms(&self) -> bool {
+        self.pending_algorithms_revision().is_some()
+    }
+
+    pub fn mark_algorithms_persisted(&self, persisted_rev: u64) {
+        self.algorithms_persisted_revision
+            .store(persisted_rev, Ordering::SeqCst);
+    }
+
+    pub fn set_persist_algorithms_fn<F>(&self, f: F)
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        *self.persist_algorithms_fn.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub fn try_persist_algorithms(&self) -> Result<(), String> {
+        if let Some(f) = self.persist_algorithms_fn.lock().unwrap().as_ref() {
+            f()
+        } else {
+            Ok(())
+        }
     }
 
     pub fn set_cred_algs_from_store(&self, cred: Vec<i64>) {
@@ -266,7 +306,7 @@ impl ControlState {
                 } else if !list.contains(&alg) {
                     list.push(alg);
                 }
-                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.mark_algorithms_pending();
                 self.record_event(&format!(
                     "Credential algorithm {} ({alg}) {}",
                     cred_alg_meta(alg).0,
@@ -284,7 +324,7 @@ impl ControlState {
                 } else if !list.contains(&alg) {
                     list.push(alg);
                 }
-                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.mark_algorithms_pending();
                 self.record_event(&format!(
                     "previewSign algorithm {} ({alg}) {}",
                     preview_sign_alg_meta(alg).0,
@@ -310,7 +350,7 @@ impl ControlState {
                     })
                     .collect();
                 *self.disabled_cred_algs.lock().unwrap() = filtered;
-                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.mark_algorithms_pending();
                 self.record_event("Updated enabled credential algorithms");
                 Ok(())
             }
@@ -322,7 +362,7 @@ impl ControlState {
                     })
                     .collect();
                 *self.disabled_ps_algs.lock().unwrap() = filtered;
-                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.mark_algorithms_pending();
                 self.record_event("Updated enabled previewSign algorithms");
                 Ok(())
             }
@@ -351,7 +391,7 @@ impl ControlState {
                 };
                 let disabled: Vec<i64> = all.into_iter().filter(|&a| !keep(a)).collect();
                 *self.disabled_cred_algs.lock().unwrap() = disabled;
-                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.mark_algorithms_pending();
                 self.record_event(&format!("Applied credential algorithm preset: {preset}"));
                 Ok(())
             }
@@ -367,7 +407,7 @@ impl ControlState {
                 };
                 let disabled: Vec<i64> = all.iter().copied().filter(|&a| !keep(a)).collect();
                 *self.disabled_ps_algs.lock().unwrap() = disabled;
-                self.algorithms_dirty.store(true, Ordering::SeqCst);
+                self.mark_algorithms_pending();
                 self.record_event(&format!("Applied previewSign algorithm preset: {preset}"));
                 Ok(())
             }
@@ -1520,7 +1560,14 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 Err("Provide alg & enable, preset, or disabled query parameter".to_string())
             };
             match res {
-                Ok(()) => ("200 OK", "application/json", control.algorithms_json()),
+                Ok(()) => match control.try_persist_algorithms() {
+                    Ok(()) => ("200 OK", "application/json", control.algorithms_json()),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                    ),
+                },
                 Err(err) => (
                     "400 Bad Request",
                     "application/json",
