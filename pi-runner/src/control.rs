@@ -1,6 +1,8 @@
 //! Shared authenticator control state + built-in HTTP dashboard, CTAP debug console,
 //! and VirtualHere (:7575) + USB/IP (:3240) + Gadget transport controls.
 
+use crate::attestation::{BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
+use crate::metadata::generate_mds3_metadata_json;
 use crate::touchly::TouchlyManager;
 use std::collections::VecDeque;
 use std::fs;
@@ -140,8 +142,10 @@ pub struct ControlState {
     pub cold_boot_requested: AtomicBool,
     pub factory_reset_requested: AtomicBool,
     pub algorithms_dirty: AtomicBool,
+    pub packed_attestation_dirty: AtomicBool,
     disabled_cred_algs: Mutex<Vec<i64>>,
     disabled_ps_algs: Mutex<Vec<i64>>,
+    packed_attestation: Mutex<PackedAttestationConfig>,
     pending_decision: Mutex<Option<(UpDecision, Instant)>>,
     last_event: Mutex<String>,
     active_scp: Mutex<String>,
@@ -172,8 +176,10 @@ impl ControlState {
             cold_boot_requested: AtomicBool::new(false),
             factory_reset_requested: AtomicBool::new(false),
             algorithms_dirty: AtomicBool::new(false),
+            packed_attestation_dirty: AtomicBool::new(false),
             disabled_cred_algs: Mutex::new(Vec::new()),
             disabled_ps_algs: Mutex::new(Vec::new()),
+            packed_attestation: Mutex::new(PackedAttestationConfig::default()),
             pending_decision: Mutex::new(None),
             last_event: Mutex::new("Started".to_string()),
             active_scp: Mutex::new("none".to_string()),
@@ -316,6 +322,7 @@ impl ControlState {
                     "experimental" => Box::new(|a| cred_alg_meta(a).1 == "experimental"),
                     "classical" => Box::new(|a| cred_alg_meta(a).2 == "classical"),
                     "pq" => Box::new(|a| cred_alg_meta(a).2 == "pq"),
+                    "composite" => Box::new(|a| matches!(a, -56 | -57)),
                     "es256" => Box::new(|a| a == -7),
                     _ => return Err(format!("Unknown credential preset '{preset}'")),
                 };
@@ -691,6 +698,42 @@ impl ControlState {
         }
     }
 
+    pub fn packed_attestation(&self) -> PackedAttestationConfig {
+        *self.packed_attestation.lock().unwrap()
+    }
+
+    pub fn set_packed_attestation(&self, cfg: PackedAttestationConfig, mark_dirty: bool) {
+        *self.packed_attestation.lock().unwrap() = cfg;
+        if mark_dirty {
+            self.packed_attestation_dirty.store(true, Ordering::SeqCst);
+            self.record_event(&format!(
+                "Packed attestation set to batch={} / root+leaf={}",
+                cfg.batch_key.label(),
+                cfg.cert_sig.label()
+            ));
+        }
+    }
+
+    pub fn packed_attestation_json(&self) -> String {
+        let cfg = self.packed_attestation();
+        format!(
+            "{{\"batch_key\":\"{}\",\"batch_key_label\":\"{}\",\"batch_key_cose_alg\":{},\"cert_sig\":\"{}\",\"cert_sig_label\":\"{}\"}}",
+            cfg.batch_key.as_str(),
+            json_escape(cfg.batch_key.label()),
+            cfg.batch_key.cose_alg(),
+            cfg.cert_sig.as_str(),
+            json_escape(cfg.cert_sig.label()),
+        )
+    }
+
+    pub fn mds3_metadata_json(&self) -> String {
+        let snap = self.snapshot.lock().unwrap().clone();
+        let disabled_cred = self.disabled_cred_algs();
+        let disabled_ps = self.disabled_ps_algs();
+        let packed_cfg = self.packed_attestation();
+        generate_mds3_metadata_json(&snap, &disabled_cred, &disabled_ps, packed_cfg)
+    }
+
     pub fn status_json(&self) -> String {
         let last_event = json_escape(&self.last_event.lock().unwrap());
         let active_scp = json_escape(&self.active_scp.lock().unwrap());
@@ -722,9 +765,10 @@ impl ControlState {
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
         let algs_json = self.algorithms_json();
+        let packed_att_json = self.packed_attestation_json();
 
         format!(
-            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
@@ -750,6 +794,7 @@ impl ControlState {
             last_event,
             touchly_json,
             algs_json,
+            packed_att_json,
             json_escape(&snap.aaguid),
             snap.firmware_version,
             snap.resident_keys,
@@ -1323,6 +1368,61 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
+        ("GET", "/api/attestation") => (
+            "200 OK",
+            "application/json",
+            control.packed_attestation_json(),
+        ),
+        ("POST", "/api/attestation") => {
+            let cur = control.packed_attestation();
+            let batch_res = match query_param(target, "batch_key") {
+                Some(v) => BatchKeyAlg::parse(v).ok_or_else(|| {
+                    format!(
+                        "Invalid batch_key '{v}' (expected p256, p384, p521, mldsa65, mldsa87)"
+                    )
+                }),
+                None => Ok(cur.batch_key),
+            };
+            let sig_res = match query_param(target, "cert_sig") {
+                Some(v) => CertSigAlg::parse(v).ok_or_else(|| {
+                    format!(
+                        "Invalid cert_sig '{v}' (expected p256, p384, p521, rsa4096, mldsa65, mldsa87)"
+                    )
+                }),
+                None => Ok(cur.cert_sig),
+            };
+            match (batch_res, sig_res) {
+                (Ok(batch_key), Ok(cert_sig)) => {
+                    control.set_packed_attestation(
+                        PackedAttestationConfig {
+                            batch_key,
+                            cert_sig,
+                        },
+                        true,
+                    );
+                    ("200 OK", "application/json", control.packed_attestation_json())
+                }
+                (Err(e), _) | (_, Err(e)) => (
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                ),
+            }
+        }
+        ("GET", "/api/metadata") => {
+            let body = control.mds3_metadata_json();
+            let extra_hdr = if matches!(query_param(target, "download"), Some("1" | "true")) {
+                "Content-Disposition: attachment; filename=\"fidont_mds3_metadata.json\"\r\n"
+            } else {
+                ""
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
         ("GET", "/api/algorithms") => ("200 OK", "application/json", control.algorithms_json()),
         ("POST", "/api/algorithms") => {
             let scope = query_param(target, "scope").unwrap_or("credential");
@@ -1658,6 +1758,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','experimental')">Experimental Only</button>
         <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','classical')">Classical</button>
         <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','pq')">PQ</button>
+        <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','composite')">Composite</button>
         <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','es256')">ES256 Only</button>
       </div>
       <div id="credAlgContainer"></div>
@@ -1678,6 +1779,44 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <div id="psAlgContainer"></div>
       <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
         ARKG algorithms (<code>-65539</code>/<code>-65540</code>/<code>-65541</code>) can be toggled independently of non-ARKG full-message and split ECDSA algorithms.
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Non-PQ Packed Attestation &amp; MDS3 Metadata</h2>
+      <div class="kv" style="margin-bottom:8px">
+        <div class="k">Active Packed</div><div class="v" id="stPackedAtt">-</div>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <div style="flex:1">
+          <div style="font-size:0.72rem;color:#94a3b8;margin-bottom:3px">Batch Key</div>
+          <select id="selBatchKey" style="width:100%;padding:6px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
+            <option value="p256">P-256 (ES256, -7)</option>
+            <option value="p384">P-384 (ES384, -35)</option>
+            <option value="p521" selected>P-521 (ES512, -36)</option>
+            <option value="mldsa65">ML-DSA-65 (-49)</option>
+            <option value="mldsa87">ML-DSA-87 (-50)</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <div style="font-size:0.72rem;color:#94a3b8;margin-bottom:3px">Root &amp; Leaf Cert Signer</div>
+          <select id="selCertSig" style="width:100%;padding:6px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
+            <option value="p256">P-256 (ECDSA-SHA256)</option>
+            <option value="p384">P-384 (ECDSA-SHA384)</option>
+            <option value="p521">P-521 (ECDSA-SHA512)</option>
+            <option value="rsa4096" selected>RSA-4096 (SHA-512)</option>
+            <option value="mldsa65">ML-DSA-65</option>
+            <option value="mldsa87">ML-DSA-87</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn-ok" style="flex:1.2" onclick="applyPackedAttestation()">Apply Packed Attestation</button>
+        <a class="btn-sec" style="flex:1;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center" href="/api/metadata?download=1" download="fidont_mds3_metadata.json">Download MDS3 JSON</a>
+        <a class="btn-sec" style="flex:0.6;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center" href="/api/metadata" target="_blank">View</a>
+      </div>
+      <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
+        Dynamically generates FIDO MDS3 metadata matching the currently enabled algorithms, live AAGUID, firmware version, and active attestation root certificates.
       </div>
     </div>
 
@@ -1836,6 +1975,15 @@ async function pollStatus() {
     const credOn = credList.filter(x => x.enabled).length;
     const psOn = psList.filter(x => x.enabled).length;
     document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
+    if (s.packed_attestation) {
+      const pa = s.packed_attestation;
+      document.getElementById('stPackedAtt').textContent = `${pa.batch_key_label} / ${pa.cert_sig_label}`;
+      const selB = document.getElementById('selBatchKey');
+      const selS = document.getElementById('selCertSig');
+      if (document.activeElement !== selB && selB.value !== pa.batch_key) selB.value = pa.batch_key;
+      if (document.activeElement !== selS && selS.value !== pa.cert_sig) selS.value = pa.cert_sig;
+    }
+
     renderAlgorithms(credList, psList);
     document.getElementById('stRk').textContent = `${a.resident_keys} / ${a.max_resident_keys}`;
     document.getElementById('stPin').textContent = a.pin_set
@@ -2154,6 +2302,12 @@ async function toggleAlg(scope, alg, enable) {
 
 async function applyAlgPreset(scope, preset) {
   await post(`/api/algorithms?scope=${encodeURIComponent(scope)}&preset=${encodeURIComponent(preset)}`);
+}
+
+async function applyPackedAttestation() {
+  const b = document.getElementById('selBatchKey').value;
+  const c = document.getElementById('selCertSig').value;
+  await post(`/api/attestation?batch_key=${encodeURIComponent(b)}&cert_sig=${encodeURIComponent(c)}`);
 }
 
 pollStatus();

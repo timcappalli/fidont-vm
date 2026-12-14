@@ -1,6 +1,6 @@
 [package]
 name = "fidont-pi"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 license = "Apache-2.0"
 description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator with USB CTAPHID + CCID (SCP11b + EXP-GP-KEM)"
@@ -39,6 +39,9 @@ cmac = "0.7.2"
 sha2 = "0.10.6"
 hkdf = "0.12.3"
 p256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdh", "ecdsa"] }
+p384 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa"] }
+p521 = { version = "0.14.1", default-features = false, features = ["alloc", "ecdsa"] }
+crypto-bigint = { version = "0.7.12", default-features = false }
 subtle = "2.2"
 zeroize = { version = "1.5.7", features = ["derive"] }
 wasefire-store = { version = "0.2.4", features = ["std"] }

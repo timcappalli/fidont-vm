@@ -3,11 +3,14 @@
 
 extern crate alloc;
 
+pub mod attestation;
+pub mod attestation_rsa4096_root;
 pub mod ccid;
 pub mod control;
 pub mod env;
 pub mod gpio;
 pub mod hid;
+pub mod metadata;
 pub mod scp;
 pub mod touchly;
 pub mod vendor;

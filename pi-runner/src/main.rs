@@ -1,5 +1,8 @@
 //! Standalone FIDOn't (OpenSK CTAP 2.3) authenticator daemon with Composite USB CTAPHID + CCID (`SCP11b` + Experimental `EXP-GP-KEM`).
 
+use fidont_pi::attestation::{
+    PackedAttestationConfig, apply_packed_attestation_to_persist, generate_packed_attestation,
+};
 use fidont_pi::ccid::fido_applet::CtapSmartCardDispatcher;
 use fidont_pi::ccid::usb_ffs::spawn_ccid_ffs_worker;
 use fidont_pi::control::{CcidSecurityPolicy, ControlState, UpDecision, UpMode};
@@ -258,6 +261,10 @@ fn main() {
     });
     let scp_material = Arc::new(ScpProvisionedMaterial::from_seeds(&scp_seeds));
     control.set_scp_trust_anchors_json(scp_material.trust_anchors_json());
+    control.set_packed_attestation(
+        PackedAttestationConfig::load_or_default(&args.store_path),
+        false,
+    );
 
     let _http_handle = if let Some(addr) = args.http_addr.clone() {
         match fidont_pi::control::spawn_http_server(addr, control.clone()) {
@@ -341,6 +348,46 @@ fn main() {
                 .env()
                 .persist()
                 .set_disabled_preview_sign_algorithms(&ps_disabled);
+        }
+
+        if control.packed_attestation_dirty.swap(false, Ordering::SeqCst) {
+            let cfg = control.packed_attestation();
+            let mut ctap = ctap_shared.lock().unwrap();
+            let aaguid_res = ctap.env().persist().aaguid();
+            match aaguid_res {
+                Ok(aaguid) => match generate_packed_attestation(cfg, &aaguid) {
+                    Ok(generated) => {
+                        match apply_packed_attestation_to_persist(ctap.env().persist(), &generated) {
+                            Ok(()) => {
+                                let _ = cfg.save(&args.store_path);
+                                control.update_snapshot(ctap.env().snapshot());
+                                control.push_log(format!(
+                                    "[attestation] Applied non-PQ packed attestation: batch={} / root+leaf={} (leaf={}B, root={}B)",
+                                    cfg.batch_key.label(),
+                                    cfg.cert_sig.label(),
+                                    generated.leaf_cert_der.len(),
+                                    generated.root_cert_der.len(),
+                                ));
+                            }
+                            Err(err) => {
+                                control.push_log(format!(
+                                    "[attestation] Failed to persist packed attestation: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        control.push_log(format!(
+                            "[attestation] Failed to generate packed attestation: {err}"
+                        ));
+                    }
+                },
+                Err(err) => {
+                    control.push_log(format!(
+                        "[attestation] Failed to read AAGUID from store: {err:?}"
+                    ));
+                }
+            }
         }
 
         if control.factory_reset_requested.swap(false, Ordering::SeqCst) {
