@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 
 pub trait HidTransport: Send {
     fn send(&mut self, buf: &[u8; 64], endpoint: UsbEndpoint) -> CtapResult<()>;
+    /// Processing reports are expendable when the IN endpoint is busy.
+    fn send_processing(&mut self, buf: &[u8; 64]) -> CtapResult<()> {
+        self.send(buf, UsbEndpoint::MainHid)
+    }
     fn recv(&mut self, buf: &mut [u8; 64], timeout_ms: usize) -> CtapResult<RecvStatus>;
     fn is_connected(&self) -> bool {
         true
@@ -39,6 +43,52 @@ impl SharedHid {
 
     pub fn recv(&self, buf: &mut [u8; 64], timeout_ms: usize) -> CtapResult<RecvStatus> {
         self.inner.lock().unwrap().recv(buf, timeout_ms)
+    }
+
+    /// Keep synchronous CBOR work responsive. Only an initial CBOR report
+    /// or a continuation can dispatch a CTAP2 operation. The scope joins
+    /// before the first response report, even on early return or unwind.
+    pub fn with_processing<R>(
+        &self,
+        packet: &[u8; 64],
+        waiting_for_up: &std::sync::atomic::AtomicBool,
+        process: impl FnOnce() -> R,
+    ) -> R {
+        use opensk::ctap::hid::{CtapHid, KeepaliveStatus};
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        if packet[4] >= 0x80
+            && (packet[4] != 0x90 || u16::from_be_bytes([packet[5], packet[6]]) > 57)
+        {
+            return process();
+        }
+        let cid = packet[..4].try_into().unwrap();
+        std::thread::scope(|scope| {
+            let (stop, stopped) = channel::<()>();
+            scope.spawn(move || {
+                let report =
+                    CtapHid::<crate::env::PiEnv>::keepalive(cid, KeepaliveStatus::Processing)
+                        .next()
+                        .unwrap();
+                while let Err(RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(30))
+                {
+                    // OpenSK owns UP_NEEDED and cancellation during touch.
+                    // Never queue a stale status behind a blocking HID read.
+                    if let Ok(mut transport) = self.inner.try_lock()
+                        && !waiting_for_up.load(Ordering::Relaxed)
+                        && transport.send_processing(&report).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let result = process();
+            drop(stop);
+            result
+        })
     }
 
     pub fn is_connected(&self) -> bool {
@@ -117,6 +167,19 @@ impl HidTransport for LinuxHidGadget {
         }
     }
 
+    fn send_processing(&mut self, buf: &[u8; 64]) -> CtapResult<()> {
+        // O_NONBLOCK: a stalled host must not delay the actual response.
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        match file.write(buf) {
+            Ok(64) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            _ => Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE),
+        }
+    }
+
     fn recv(&mut self, buf: &mut [u8; 64], timeout_ms: usize) -> CtapResult<RecvStatus> {
         let Some(file) = self.file.as_mut() else {
             return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
@@ -182,5 +245,43 @@ impl HidTransport for MemoryHidTransport {
         } else {
             Ok(RecvStatus::Timeout)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::Duration;
+
+    struct Capture(mpsc::Sender<[u8; 64]>);
+
+    impl HidTransport for Capture {
+        fn send(&mut self, buf: &[u8; 64], _: UsbEndpoint) -> CtapResult<()> {
+            self.0.send(*buf).unwrap();
+            Ok(())
+        }
+        fn recv(&mut self, _: &mut [u8; 64], _: usize) -> CtapResult<RecvStatus> {
+            Ok(RecvStatus::Timeout)
+        }
+    }
+
+    #[test]
+    fn processing_reports_follow_cid_and_stop_before_response() {
+        let (tx, rx) = mpsc::channel();
+        let hid = SharedHid::new(Capture(tx));
+        let mut req = [0; 64];
+        req[..8].copy_from_slice(&[1, 2, 3, 4, 0x90, 0, 1, 2]);
+        hid.with_processing(&req, &AtomicBool::new(false), || {
+            for _ in 0..2 {
+                let report = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert_eq!(&report[..8], &[1, 2, 3, 4, 0xbb, 0, 1, 1]);
+            }
+        });
+        hid.send(&req, UsbEndpoint::MainHid).unwrap();
+        assert_eq!(rx.recv().unwrap(), req);
+        hid.with_processing(&req, &AtomicBool::new(true), || {
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        });
     }
 }

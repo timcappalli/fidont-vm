@@ -242,7 +242,7 @@ impl CtapSmartCardDispatcher {
                     let _ = tx.send(resp);
                 });
                 let started = Instant::now();
-                match rx.recv_timeout(Duration::from_millis(60)) {
+                match rx.recv_timeout(Duration::from_millis(35)) {
                     Ok(resp) => {
                         if let Ok(mut guard) = self.ctap.try_lock() {
                             let (cred, ps) = guard.env().read_persisted_algorithms();
@@ -300,7 +300,9 @@ impl CtapSmartCardDispatcher {
                 self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
                 return (resp, sw::SUCCESS);
             }
-            match rx.recv_timeout(Duration::from_millis(60)) {
+            // The host already waited between polls. Do not add a second
+            // long wait to its interval, including for encrypted APDUs.
+            match rx.recv_timeout(Duration::ZERO) {
                 Ok(resp) => {
                     if let Ok(mut guard) = self.ctap.try_lock() {
                         let (cred, ps) = guard.env().read_persisted_algorithms();

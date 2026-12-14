@@ -159,7 +159,9 @@ impl UserPresence for PiUserPresence {
         packet: &mut [u8; 64],
         timeout_ms: usize,
     ) -> UserPresenceWaitResult {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        // Return control to OpenSK early enough to send UP_NEEDED with
+        // headroom for Linux scheduling, USB polling and the next phase.
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(50) as u64);
 
         if self.control.up_mode() == UpMode::Auto {
             let configured_ms = self.control.auto_delay_ms.load(Ordering::Relaxed);
@@ -650,7 +652,7 @@ mod tests {
         let mut pkt = [0u8; 64];
         let mut approved = false;
         let mut slices = 0;
-        for _ in 0..6 {
+        for _ in 0..8 {
             slices += 1;
             let (status, _) = up.wait_with_timeout(&mut pkt, 100).unwrap();
             if status.is_ok() {
@@ -660,8 +662,8 @@ mod tests {
         }
         up.check_complete();
 
-        assert!(approved, "Auto-UP with 220ms delay must approve across 100ms keepalive slices");
-        assert!((2..=4).contains(&slices), "expected 2-4 slices, got {slices}");
+        assert!(approved, "Auto-UP with 220ms delay must approve across shortened keepalive slices");
+        assert!((2..=6).contains(&slices), "expected 2-6 slices, got {slices}");
     }
 
     #[cfg(unix)]

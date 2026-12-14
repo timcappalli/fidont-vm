@@ -351,6 +351,9 @@ fn run_scp_handshake(
     Ok(chan)
 }
 
+// Leave room for USB scheduling, secure messaging and response transfer.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
 fn send_ctap_cbor(
     transport: &mut impl ApduTransport,
     mut scp_chan: Option<&mut ScpActiveChannel>,
@@ -376,7 +379,7 @@ fn send_ctap_cbor(
                 );
                 prompted_touch = true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(POLL_INTERVAL);
             let poll = chan.wrap_command_apdu(
                 0x80,
                 ins::NFCCTAP_GETRESPONSE,
@@ -412,7 +415,7 @@ fn send_ctap_cbor(
                 );
                 prompted_touch = true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(POLL_INTERVAL);
             let poll = build_extended_capdu(
                 0x80,
                 ins::NFCCTAP_GETRESPONSE,

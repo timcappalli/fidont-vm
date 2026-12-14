@@ -576,9 +576,11 @@ fn main() {
 
                 let snap_opt = {
                     let mut ctap = ctap_shared.lock().unwrap();
-                    let out_packets: Vec<[u8; 64]> = ctap
-                        .process_hid_packet(&packet, Transport::MainHid)
-                        .collect();
+                    let out_packets: Vec<[u8; 64]> = hid.with_processing(
+                        &packet,
+                        &control.waiting_for_up,
+                        || ctap.process_hid_packet(&packet, Transport::MainHid).collect(),
+                    );
                     for send_packet in out_packets {
                         if first_resp.is_none() {
                             first_resp = Some(send_packet);
