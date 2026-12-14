@@ -14,7 +14,7 @@ use p256::ecdsa::{
     Signature as EcdsaSig, SigningKey as EcdsaSigningKey, VerifyingKey as EcdsaVerifyingKey,
     signature::{Signer as _, Verifier as _},
 };
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use rand::rngs::OsRng;
 use rand_core::RngCore;
 use std::fs;
@@ -222,9 +222,9 @@ impl ScpProvisionedMaterial {
     pub fn from_seeds(seeds: &ScpKeySeeds) -> Self {
         // 1. Normative SCP11b (P-256 ECKA signed by ECDSA-P256 CA)
         let ca_ecdsa = EcdsaSigningKey::from_slice(&seeds.ca_p256).expect("valid ca_p256");
-        let ca_ecdsa_pub = ca_ecdsa.verifying_key().to_encoded_point(false);
+        let ca_ecdsa_pub = ca_ecdsa.verifying_key().to_sec1_point(false);
         let sd_p256_scp11 = P256SecretKey::from_slice(&seeds.sd_p256_scp11).expect("valid sd_p256");
-        let sd_p256_pub = sd_p256_scp11.public_key().to_encoded_point(false);
+        let sd_p256_pub = sd_p256_scp11.public_key().to_sec1_point(false);
 
         let ca_spki_11b = encode_spki_ec_p256(ca_ecdsa_pub.as_bytes());
         let leaf_spki_11b = encode_spki_ec_p256(sd_p256_pub.as_bytes());
@@ -283,9 +283,9 @@ impl ScpProvisionedMaterial {
 
         // 3. Experimental EXP-GP-KEM Hybrid PQ/T (P-256 + ML-KEM-768 signed by Composite CA)
         let ca_hyb_ecdsa = EcdsaSigningKey::from_slice(&seeds.ca_hybrid_p256).expect("valid");
-        let ca_hyb_ecdsa_pub = ca_hyb_ecdsa.verifying_key().to_encoded_point(false);
+        let ca_hyb_ecdsa_pub = ca_hyb_ecdsa.verifying_key().to_sec1_point(false);
         let sd_hybrid_p256 = P256SecretKey::from_slice(&seeds.sd_hybrid_p256).expect("valid");
-        let sd_hyb_p256_pub = sd_hybrid_p256.public_key().to_encoded_point(false);
+        let sd_hyb_p256_pub = sd_hybrid_p256.public_key().to_sec1_point(false);
 
         let mut hyb_kem_seed_bytes = seeds.sd_mlkem768;
         for i in 0..32 {

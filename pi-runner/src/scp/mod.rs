@@ -18,7 +18,7 @@ use ml_kem::{
     KeyExport as _, MlKem1024, MlKem768,
 };
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p256::{PublicKey as P256PublicKey, SecretKey as P256SecretKey};
 use rand::rngs::OsRng;
 use rand_core::RngCore;
@@ -152,7 +152,7 @@ impl ScpSecurityDomain {
             P256PublicKey::from_sec1_bytes(oce_epk_bytes).map_err(|_| sw::WRONG_DATA)?;
 
         let esk_sd = random_p256_secret_key();
-        let epk_sd_bytes = esk_sd.public_key().to_encoded_point(false);
+        let epk_sd_bytes = esk_sd.public_key().to_sec1_point(false);
 
         // GlobalPlatform Amendment F Section 6.2 (SCP11b): ShS = ShSee || ShSss
         let sh_see = diffie_hellman(esk_sd.to_nonzero_scalar(), oce_pk.as_affine());
@@ -223,7 +223,7 @@ impl ScpSecurityDomain {
                 let ss_kem = self.material.sd_hybrid_mlkem768.decapsulate(ct);
 
                 let esk_sd = random_p256_secret_key();
-                let epk_sd_bytes = esk_sd.public_key().to_encoded_point(false);
+                let epk_sd_bytes = esk_sd.public_key().to_sec1_point(false);
                 let sh_see = diffie_hellman(esk_sd.to_nonzero_scalar(), oce_pk.as_affine());
                 let sh_sss = diffie_hellman(
                     self.material.sd_hybrid_p256.to_nonzero_scalar(),
@@ -240,7 +240,7 @@ impl ScpSecurityDomain {
                     self.material
                         .sd_hybrid_p256
                         .public_key()
-                        .to_encoded_point(false)
+                        .to_sec1_point(false)
                         .as_bytes(),
                 );
                 static_pk.extend_from_slice(
@@ -372,7 +372,7 @@ impl PendingHostHandshake {
         let (oce_ephem_p256, kem_shared_secret, share_payload) = match suite {
             ScpSuite::Scp11bP256 => {
                 let esk_oce = random_p256_secret_key();
-                let epk_oce = esk_oce.public_key().to_encoded_point(false);
+                let epk_oce = esk_oce.public_key().to_sec1_point(false);
                 (Some(esk_oce), None, epk_oce.as_bytes().to_vec())
             }
             ScpSuite::ExpGpKem768 => {
@@ -402,7 +402,7 @@ impl PendingHostHandshake {
             }
             ScpSuite::ExpGpKemHybridP256MlKem768 => {
                 let esk_oce = random_p256_secret_key();
-                let epk_oce = esk_oce.public_key().to_encoded_point(false);
+                let epk_oce = esk_oce.public_key().to_sec1_point(false);
                 let ek = EncapsulationKey::<MlKem768>::new(
                     sd_static_pk[65..].try_into().map_err(|_| "bad hybrid EK")?,
                 )
