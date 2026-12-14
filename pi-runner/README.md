@@ -74,3 +74,28 @@ sudo systemctl restart fidont-usb-gadget fidont-pi
 ## Provisioning Certificates & AAGUID (`configure.py`)
 
 Once attached to your host (either via VirtualHere or USB-C cable), run OpenSK's `tools/configure.py` exactly as you do with the nRF52840 board—the `0x40` vendor command is built into `fidont-pi` and persisted to `/var/lib/fidont/store.bin`.
+
+## FN-DSA binary64 signing
+
+The default build uses software division and square root with native binary64
+addition and multiplication on ARM64 and AMD64. It verifies each FN-DSA
+signature before returning it. The dashboard and `/api/status` report
+`fndsa_float_profile` and `fndsa_self_check`. These are implementation details
+and do not change COSE identifiers, GetInfo, or MDS metadata.
+
+Run the two FN-DSA integration tests from this directory with any profile.
+
+```sh
+cargo test --locked --tests fndsa
+cargo test --locked --tests --no-default-features --features fndsa-self-check fndsa
+cargo test --locked --tests --features fndsa-float-emulated fndsa
+```
+
+The second command uses the native backend on ARM64 and AMD64. The third
+selects full binary64 emulation, which takes precedence over hardened mode.
+All modes use fresh OS randomness for signing. These profiles are experimental
+and make no claim of FIPS 206 validation or constant-time execution.
+
+The host-only PC/SC reader tool is opt-in. Build it on a host with PC/SC
+development libraries using `cargo build --locked --features pcsc-client --bin fidont-ccid-client`.
+The Pi authenticator and simulated CCID tests do not require these libraries.

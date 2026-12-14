@@ -16,13 +16,21 @@ path = "src/main.rs"
 [[bin]]
 name = "fidont-ccid-client"
 path = "src/bin/fidont-ccid-client.rs"
+required-features = ["pcsc-client"]
 
 [[bin]]
 name = "fidont-provision-store"
 path = "src/bin/fidont-provision-store.rs"
 
+[features]
+pcsc-client = []
+default = ["fndsa-float-hardened", "fndsa-self-check"]
+fndsa-float-hardened = ["opensk/fndsa-float-hardened"]
+fndsa-float-emulated = ["opensk/fndsa-float-emulated"]
+fndsa-self-check = ["opensk/fndsa-self-check"]
+
 [dependencies]
-opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "6767de88f599104404f6fb6281de2af6f2233cea", default-features = false, features = [
+opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db489075eb425802d43cdc31c51b", default-features = false, features = [
   "std",
   "brainpool",
   "ctap1",
@@ -30,8 +38,8 @@ opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "6767de88f5991044
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "6767de88f599104404f6fb6281de2af6f2233cea" }
-ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "6767de88f599104404f6fb6281de2af6f2233cea", default-features = false, features = ["alloc"] }
+sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db489075eb425802d43cdc31c51b" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db489075eb425802d43cdc31c51b", default-features = false, features = ["alloc"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 aes = "0.8.4"
 cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }

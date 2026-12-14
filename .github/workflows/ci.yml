@@ -44,8 +44,8 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
         working-directory: pi-runner
-      - name: Run locked unit tests
-        run: cargo test --locked --lib
+      - name: Run locked unit and integration tests
+        run: cargo test --locked --all-targets
         working-directory: pi-runner
       - name: Build locked release binaries
         run: cargo build --release --locked --bin fidont-pi --bin fidont-provision-store

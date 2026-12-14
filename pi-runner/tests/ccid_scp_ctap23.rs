@@ -141,6 +141,10 @@ impl TestRig {
 }
 
 fn build_mldsa87_make_cred(rp_id: &str) -> Vec<u8> {
+    build_make_cred(rp_id, -50)
+}
+
+fn build_make_cred(rp_id: &str, alg: i64) -> Vec<u8> {
     let cdh: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
     let map = cbor_map! {
         1 => cbor_bytes!(cdh.to_vec()),
@@ -151,7 +155,7 @@ fn build_mldsa87_make_cred(rp_id: &str) -> Vec<u8> {
             "displayName" => cbor_text!("Test User")
         },
         4 => cbor_array![
-            cbor_map! { "alg" => cbor_int!(-50), "type" => cbor_text!("public-key") }
+            cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") }
         ],
     };
     let mut out = vec![0x01];
@@ -764,4 +768,24 @@ fn test_ctap23_smartcard_touch_up_required_keepalive_cancel_decline_and_ctap1() 
         "U2F authentication response byte 0 must indicate user_presence = 0x01"
     );
     assert!(!rig.control.waiting_for_up.load(Ordering::Relaxed));
+}
+
+#[test]
+fn test_fndsa_ccid_make_credential_and_assertion() {
+    let mut rig = TestRig::new(UpMode::Auto);
+    rig.power_on();
+    assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+    let ca = rig.mat.ca_cert_exp_kem768.clone();
+    let mut channel = rig.open_scp(ScpSuite::ExpGpKem768, tlv::KEY_LEN_AES256, Some(&ca));
+    for (alg, size) in [(-59, 666), (-60, 1280)] {
+        let rp = "fndsa.fidont.test";
+        let mc = rig.send_encrypted_ctap(&mut channel, &build_make_cred(rp, alg));
+        assert_eq!(mc[0], 0, "MakeCredential {alg}");
+        let id = extract_cred_id(&mc[1..]);
+        let ga = rig.send_encrypted_ctap(&mut channel, &build_get_assertion(rp, &id));
+        assert_eq!(ga[0], 0, "GetAssertion {alg}");
+        let fields = extract_map(opensk::ctap::cbor_read(&ga[1..]).unwrap()).unwrap();
+        let (_, sig) = fields.into_iter().find(|(k, _)| *k == cbor_int!(3)).unwrap();
+        assert_eq!(extract_byte_string(sig).unwrap().len(), size);
+    }
 }

@@ -981,8 +981,10 @@ impl ControlState {
         let packed_att_json = Self::packed_attestation_json_from(state.packed_attestation);
 
         format!(
-            "{{\"version\":\"{}\",\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             env!("CARGO_PKG_VERSION"),
+            opensk::api::crypto::fndsa::FLOAT_PROFILE,
+            opensk::api::crypto::fndsa::SELF_CHECK,
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
@@ -2050,6 +2052,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <h2>Authenticator State Inspector</h2>
       <div class="kv">
         <div class="k">AAGUID</div><div class="v" id="stAaguid">-</div>
+        <div class="k">FN-DSA binary64</div><div class="v" id="stFnDsa">-</div>
         <div class="k">Firmware</div><div class="v" id="stFw">-</div>
         <div class="k">Resident Keys</div><div class="v" id="stRk">-</div>
         <div class="k">Client PIN</div><div class="v" id="stPin">-</div>
@@ -2202,6 +2205,7 @@ async function pollStatus() {
     const psList = (s.algorithms && s.algorithms.preview_sign) || [];
     const credOn = credList.filter(x => x.enabled).length;
     const psOn = psList.filter(x => x.enabled).length;
+    document.getElementById('stFnDsa').textContent = `${s.fndsa_float_profile} · self-check ${s.fndsa_self_check ? 'on' : 'off'}`;
     document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
     if (s.packed_attestation) {
       const pa = s.packed_attestation;
