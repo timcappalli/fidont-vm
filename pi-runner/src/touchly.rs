@@ -33,7 +33,7 @@ impl Default for TouchlyConfig {
     fn default() -> Self {
         Self {
             pin: 21,
-            mode: "chirp".to_string(),
+            mode: "legacy-chirp".to_string(),
             hold_sec: 1.70,
             interval_sec: 0.45,
             max_duration_sec: 25.0,
