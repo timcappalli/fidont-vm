@@ -1,6 +1,6 @@
 [package]
 name = "fidont-pi"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2024"
 license = "Apache-2.0"
 description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator with USB CTAPHID + CCID (SCP11b + EXP-GP-KEM)"
@@ -30,7 +30,7 @@ fndsa-float-emulated = ["opensk/fndsa-float-emulated"]
 fndsa-self-check = ["opensk/fndsa-self-check"]
 
 [dependencies]
-opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db489075eb425802d43cdc31c51b", default-features = false, features = [
+opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "136dd4688d81c70cd4fed193fecc0b35c45ef0d2", default-features = false, features = [
   "std",
   "brainpool",
   "ctap1",
@@ -38,8 +38,8 @@ opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db48
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db489075eb425802d43cdc31c51b" }
-ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "47015a7f2715db489075eb425802d43cdc31c51b", default-features = false, features = ["alloc"] }
+sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "136dd4688d81c70cd4fed193fecc0b35c45ef0d2" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "136dd4688d81c70cd4fed193fecc0b35c45ef0d2", default-features = false, features = ["alloc"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 aes = "0.8.4"
 cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }

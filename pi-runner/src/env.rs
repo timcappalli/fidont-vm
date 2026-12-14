@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use wasefire_store::{BufferOptions, BufferStorage, Storage, StorageIndex, Store};
 
 /// Matches `src/env.rs` (`OPENSK_FIRMWARE_VERSION`).
-pub const OPENSK_FIRMWARE_VERSION: u64 = 256;
+pub const OPENSK_FIRMWARE_VERSION: u64 = 259;
 
 const PAGE_SIZE: usize = 0x1000;
 const NUM_PAGES: usize = 64; // 256 KiB persistent flash image (plenty for PQ certs + 150 RKs)
