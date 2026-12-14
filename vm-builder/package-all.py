@@ -305,6 +305,20 @@ def verify_tarball_provenance(
             if b_tc != expected_toolchain:
                 mismatches.append(f"embedded rust-toolchain.toml channel={b_tc!r} != expected {expected_toolchain!r}")
 
+        bin_key = next((k for k in members if k.endswith("/bin/fidont-pi")), None)
+        if bin_key is not None:
+            bin_bytes = tf.extractfile(members[bin_key]).read()
+            expected_marker = f'"version":"{expected_version}"'.encode("utf-8")
+            if expected_marker not in bin_bytes:
+                mismatches.append(
+                    f"embedded bin/fidont-pi does not contain expected version marker {expected_marker!r}"
+                )
+            rec_sha = embedded_prov.get("fidont_pi_arm64_sha256", "")
+            if rec_sha:
+                act_sha = hashlib.sha256(bin_bytes).hexdigest()
+                if act_sha != rec_sha:
+                    mismatches.append(f"embedded bin/fidont-pi sha256={act_sha} != BUILD_PROVENANCE {rec_sha}")
+
     if mismatches:
         raise RuntimeError(
             f"Artifact provenance mismatch in {tar_path.name}: " + "; ".join(mismatches)

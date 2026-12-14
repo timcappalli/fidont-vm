@@ -7,8 +7,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OPENSK_ROOT="${OPENSK_ROOT:-/Users/jbradley/AntiGravity project/OpenSK}"
-OUT_FILE="${1:-/Users/jbradley/AntiGravity project/fidont-pi-bundle.tar.gz}"
-TOOLS_OUT_FILE="${2:-$(dirname "$OUT_FILE")/fidont-tools.tar.gz}"
+PREBUILT_DIR="${PREBUILT_DIR:-}"
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prebuilt-dir) PREBUILT_DIR="$2"; shift 2 ;;
+    *) POSITIONAL+=("$1"); shift ;;
+  esac
+done
+OUT_FILE="${POSITIONAL[0]:-/Users/jbradley/AntiGravity project/fidont-pi-bundle.tar.gz}"
+TOOLS_OUT_FILE="${POSITIONAL[1]:-$(dirname "$OUT_FILE")/fidont-tools.tar.gz}"
 
 PYTHON_BIN="${OPENSK_ROOT}/.venv/bin/python"
 if [[ ! -x "${PYTHON_BIN}" ]]; then
@@ -129,21 +137,73 @@ mkdir -p "${BUNDLE_DIR}/pi-runner/.cargo"
 
 populate_tools_and_certs "${BUNDLE_DIR}"
 
-if [[ -d "${SCRIPT_DIR}/bin" ]]; then
-  rsync -a "${SCRIPT_DIR}/bin/" "${BUNDLE_DIR}/bin/"
-  chmod +x "${BUNDLE_DIR}/bin/"* 2>/dev/null || true
+# Never implicitly reuse stale binaries from pi-runner/bin/.
+# Only include prebuilt Linux binaries when an explicit, provenance-verified --prebuilt-dir is supplied.
+PREBUILT_VERIFIED="false"
+if [[ -n "$PREBUILT_DIR" ]]; then
+  echo "==> Verifying prebuilt binaries from ${PREBUILT_DIR}..."
+  "${PYTHON_BIN}" - "${REPO_ROOT}" "${SCRIPT_DIR}" "${PREBUILT_DIR}" <<'PY'
+import hashlib, json, pathlib, subprocess, sys, tomllib
+repo_root = pathlib.Path(sys.argv[1])
+pi_runner = pathlib.Path(sys.argv[2])
+prebuilt = pathlib.Path(sys.argv[3])
+prov_path = prebuilt / "BUILD_PROVENANCE.json"
+if not prov_path.is_file():
+    raise SystemExit(f"ERROR: Missing {prov_path} in --prebuilt-dir")
+prov = json.loads(prov_path.read_text(encoding="utf-8"))
+ct = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
+tc_path = pi_runner / "rust-toolchain.toml"
+tc = tomllib.loads(tc_path.read_text(encoding="utf-8")) if tc_path.is_file() else {}
+expected = {
+    "fidont_vm_version": ct.get("package", {}).get("version", ""),
+    "fidont_vm_commit": subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip(),
+    "opensk_commit": ct.get("dependencies", {}).get("opensk", {}).get("rev", ""),
+    "rust_toolchain": tc.get("toolchain", {}).get("channel", ""),
+    "cargo_lock_sha256": hashlib.sha256((pi_runner / "Cargo.lock").read_bytes()).hexdigest(),
+}
+for k, exp in expected.items():
+    act = prov.get(k, "")
+    if not act or act != exp:
+        raise SystemExit(f"ERROR: --prebuilt-dir provenance mismatch on {k}: {act!r} != {exp!r}")
+arts = prov.get("artifacts", {})
+for fname in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64", "fidont-provision-store-linux-amd64"):
+    fp = prebuilt / fname
+    if not fp.is_file():
+        raise SystemExit(f"ERROR: Missing {fp} in --prebuilt-dir")
+    if fname in arts:
+        rec = arts[fname]
+        actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+        actual_sz = fp.stat().st_size
+        if rec.get("sha256") != actual_sha or rec.get("size_bytes") != actual_sz:
+            raise SystemExit(f"ERROR: Prebuilt binary hash/size mismatch for {fname}")
+# Verify compiled fidont-pi-arm64 embeds the exact expected version string
+needle = f'"version":"{expected["fidont_vm_version"]}"'.encode("utf-8")
+if needle not in (prebuilt / "fidont-pi-arm64").read_bytes():
+    raise SystemExit(f"ERROR: {prebuilt / 'fidont-pi-arm64'} does not contain expected version marker {needle!r}")
+PY
+  install -m 0755 "${PREBUILT_DIR}/fidont-pi-arm64" "${BUNDLE_DIR}/bin/fidont-pi"
+  install -m 0755 "${PREBUILT_DIR}/fidont-provision-store-linux-arm64" "${BUNDLE_DIR}/bin/fidont-provision-store-linux-arm64"
+  install -m 0755 "${PREBUILT_DIR}/fidont-provision-store-linux-amd64" "${BUNDLE_DIR}/bin/fidont-provision-store-linux-amd64"
+  for helper in fidont-provision-store fidont-provision-store-darwin-arm64 fidont-provision-store-darwin-x64; do
+    if [[ -f "${SCRIPT_DIR}/bin/${helper}" ]]; then
+      install -m 0755 "${SCRIPT_DIR}/bin/${helper}" "${BUNDLE_DIR}/bin/${helper}"
+    fi
+  done
+  PREBUILT_VERIFIED="true"
 fi
 cp "${SCRIPT_DIR}/install-pi5.sh" "${BUNDLE_DIR}/install-pi5.sh"
 chmod +x "${BUNDLE_DIR}/install-pi5.sh" "${BUNDLE_DIR}/pi-runner/install-pi5.sh" "${BUNDLE_DIR}/pi-runner/scripts/fidont-usb-gadget.sh"
 cp "${REPO_ROOT}/README.md" "${BUNDLE_DIR}/README.md"
 
-# Embed machine-readable build provenance so release packaging can verify exact source/lockfile match
-"${PYTHON_BIN}" - "${REPO_ROOT}" "${SCRIPT_DIR}" "${BUNDLE_DIR}/BUILD_PROVENANCE.json" "aarch64" <<'PY'
+# Embed machine-readable build provenance so release packaging can verify exact source/lockfile/binary match
+"${PYTHON_BIN}" - "${REPO_ROOT}" "${SCRIPT_DIR}" "${BUNDLE_DIR}/BUILD_PROVENANCE.json" "aarch64" "${PREBUILT_VERIFIED}" "${BUNDLE_DIR}/bin/fidont-pi" <<'PY'
 import datetime, hashlib, json, pathlib, subprocess, sys, tomllib
 repo_root = pathlib.Path(sys.argv[1])
 pi_runner = pathlib.Path(sys.argv[2])
 out_path = pathlib.Path(sys.argv[3])
 target_arch = sys.argv[4]
+prebuilt_verified = sys.argv[5] == "true"
+prebuilt_bin = pathlib.Path(sys.argv[6])
 cargo_toml = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
 tc_path = pi_runner / "rust-toolchain.toml"
 tc_toml = tomllib.loads(tc_path.read_text(encoding="utf-8")) if tc_path.is_file() else {}
@@ -151,6 +211,9 @@ lock_sha = hashlib.sha256((pi_runner / "Cargo.lock").read_bytes()).hexdigest()
 commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
 prov = {
     "schema_version": 1,
+    "bundle_kind": "release" if prebuilt_verified else "source",
+    "prebuilt_binaries_verified": prebuilt_verified,
+    "fidont_pi_arm64_sha256": hashlib.sha256(prebuilt_bin.read_bytes()).hexdigest() if prebuilt_bin.is_file() else "",
     "fidont_vm_version": cargo_toml.get("package", {}).get("version", ""),
     "fidont_vm_commit": commit,
     "opensk_commit": cargo_toml.get("dependencies", {}).get("opensk", {}).get("rev", ""),
@@ -172,11 +235,17 @@ TOOLS_DIR="${STAGE_DIR}/fidont-tools"
 mkdir -p "${TOOLS_DIR}"
 populate_tools_and_certs "${TOOLS_DIR}"
 
+if [[ -n "$PREBUILT_DIR" ]]; then
+  for bf in fidont-provision-store-linux-arm64 fidont-provision-store-linux-amd64; do
+    if [[ -f "${PREBUILT_DIR}/${bf}" ]]; then
+      install -m 0755 "${PREBUILT_DIR}/${bf}" "${TOOLS_DIR}/bin/${bf}"
+    fi
+  done
+fi
 if [[ -d "${SCRIPT_DIR}/bin" ]]; then
-  for bf in fidont-provision-store fidont-provision-store-darwin-arm64 fidont-provision-store-darwin-x64 fidont-provision-store-linux-arm64 fidont-provision-store-linux-amd64; do
+  for bf in fidont-provision-store fidont-provision-store-darwin-arm64 fidont-provision-store-darwin-x64; do
     if [[ -f "${SCRIPT_DIR}/bin/${bf}" ]]; then
-      cp "${SCRIPT_DIR}/bin/${bf}" "${TOOLS_DIR}/bin/${bf}"
-      chmod +x "${TOOLS_DIR}/bin/${bf}"
+      install -m 0755 "${SCRIPT_DIR}/bin/${bf}" "${TOOLS_DIR}/bin/${bf}"
     fi
   done
 fi
