@@ -128,19 +128,29 @@ impl Drop for DebugWrite {
     }
 }
 
+/// Minimum settle delay after `CTAPHID_KEEPALIVE(UPNEEDED)` when auto-approving over USB HID,
+/// preventing back-to-back `KEEPALIVE` + `CBOR` writes from racing Chrome/VirtualHere HID readers.
+const MIN_HID_AUTO_UP_DELAY_MS: u64 = 50;
+
 pub struct PiUserPresence {
     control: Arc<ControlState>,
     hid: SharedHid,
+    up_started: Option<Instant>,
 }
 
 impl PiUserPresence {
     pub fn new(control: Arc<ControlState>, hid: SharedHid) -> Self {
-        Self { control, hid }
+        Self {
+            control,
+            hid,
+            up_started: None,
+        }
     }
 }
 
 impl UserPresence for PiUserPresence {
     fn check_init(&mut self) {
+        self.up_started = Some(Instant::now());
         self.control.begin_up_wait();
     }
 
@@ -152,9 +162,16 @@ impl UserPresence for PiUserPresence {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
 
         if self.control.up_mode() == UpMode::Auto {
-            let auto_delay = Duration::from_millis(self.control.auto_delay_ms.load(Ordering::Relaxed));
-            if !auto_delay.is_zero() {
-                let target = Instant::now() + auto_delay;
+            let configured_ms = self.control.auto_delay_ms.load(Ordering::Relaxed);
+            let effective_ms = if self.hid.is_connected() {
+                configured_ms.max(MIN_HID_AUTO_UP_DELAY_MS)
+            } else {
+                configured_ms
+            };
+            let auto_delay = Duration::from_millis(effective_ms);
+            let started = *self.up_started.get_or_insert_with(Instant::now);
+            let target = started + auto_delay;
+            if Instant::now() < target {
                 let wait_until = target.min(deadline);
                 while Instant::now() < wait_until {
                     let rem_ms = wait_until
@@ -170,7 +187,7 @@ impl UserPresence for PiUserPresence {
                     }
                 }
             }
-            if Instant::now() >= deadline && !auto_delay.is_zero() {
+            if Instant::now() < target {
                 return Ok((Err(UserPresenceError::Timeout), RecvStatus::Timeout));
             }
             self.control.record_event("UP auto-approved");
@@ -221,6 +238,7 @@ impl UserPresence for PiUserPresence {
     }
 
     fn check_complete(&mut self) {
+        self.up_started = None;
         self.control.end_up_wait();
     }
 }
@@ -546,5 +564,40 @@ impl Env for PiEnv {
 
     fn process_vendor_command(&mut self, bytes: &[u8], channel: Channel) -> Option<Vec<u8>> {
         vendor::process_vendor_command(self, bytes, channel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_auto_up_approves_across_multiple_keepalive_slices() {
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            220,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut up = PiUserPresence::new(control, hid);
+
+        up.check_init();
+        let mut pkt = [0u8; 64];
+        let mut approved = false;
+        let mut slices = 0;
+        for _ in 0..6 {
+            slices += 1;
+            let (status, _) = up.wait_with_timeout(&mut pkt, 100).unwrap();
+            if status.is_ok() {
+                approved = true;
+                break;
+            }
+        }
+        up.check_complete();
+
+        assert!(approved, "Auto-UP with 220ms delay must approve across 100ms keepalive slices");
+        assert!((2..=4).contains(&slices), "expected 2-4 slices, got {slices}");
     }
 }

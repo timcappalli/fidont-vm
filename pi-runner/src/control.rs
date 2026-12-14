@@ -432,12 +432,12 @@ impl ControlState {
                     .store(self.ccid_policy.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             self.up_mode.store(UpMode::Auto as u8, Ordering::Relaxed);
-            self.auto_delay_ms.store(0, Ordering::Relaxed);
+            self.auto_delay_ms.store(50, Ordering::Relaxed);
             self.ccid_allow_admin.store(true, Ordering::Relaxed);
             self.ccid_policy
                 .store(CcidSecurityPolicy::Optional as u8, Ordering::Relaxed);
             self.record_event(
-                "Conformance Test Mode ENABLED (Auto-UP=0ms, CCID admin=allowed, CCID policy=optional)",
+                "Conformance Test Mode ENABLED (Auto-UP=50ms, CCID admin=allowed, CCID policy=optional)",
             );
         } else {
             let restored = self.saved_ccid_policy.load(Ordering::Relaxed);
@@ -1606,7 +1606,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <button id="btnConfMode" class="btn-conf" onclick="toggleConformanceMode()">Enable Conformance Test Mode</button>
       </div>
       <div style="margin-top:8px;font-size:0.78rem;color:#94a3b8;line-height:1.4">
-        One-click preset for FIDO Conformance Tools over HID &amp; CCID: sets <code>Auto-Approve UP (0ms)</code>, <code>CCID Admin = Allowed</code>, and <code>CCID Policy = Optional</code>. Turning off restores Interactive Touch &amp; CCID Ceremony-Only mode.
+        One-click preset for FIDO Conformance Tools over HID &amp; CCID: sets <code>Auto-Approve UP (50ms)</code>, <code>CCID Admin = Allowed</code>, and <code>CCID Policy = Optional</code>. Turning off restores Interactive Touch &amp; CCID Ceremony-Only mode.
       </div>
     </div>
 
@@ -1623,7 +1623,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <div class="field-row">
         <span>Auto-UP delay (ms):</span>
         <div>
-          <input id="autoDelay" type="number" min="0" max="10000" step="50" value="0">
+          <input id="autoDelay" type="number" min="0" max="10000" step="50" value="50">
           <button class="btn-sec btn-sm" onclick="saveDelay()">Set</button>
         </div>
       </div>

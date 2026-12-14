@@ -49,7 +49,7 @@ impl Default for Args {
             ccid_security: CcidSecurityPolicy::Optional,
             ccid_allow_admin: false,
             up_mode: UpMode::Interactive,
-            auto_delay_ms: 0,
+            auto_delay_ms: 50,
             http_addr: Some("0.0.0.0:8080".to_string()),
             gpio_chip: None,
             gpio_pin: Some(17), // Raspberry Pi 5 physical header pin 11 (BCM GPIO 17)
@@ -174,7 +174,7 @@ fn print_usage() {
            --store <PATH>            Persistent flash store file (default: /var/lib/fidont/store.bin)\n\
            --scp-keys <PATH>         Persistent SCP11b/EXP-GP-KEM key seed file (default: <store_dir>/scp_keys.bin)\n\
            --up-mode <MODE>          'interactive' (Web UI + GPIO button) or 'auto' (default: interactive)\n\
-           --auto-delay-ms <MS>      Delay before auto-approving UP in auto mode (default: 0)\n\
+           --auto-delay-ms <MS>      Delay before auto-approving UP in auto mode (default: 50)\n\
            --http-addr <ADDR|none>   Control Web UI / HTTP API bind address (default: 0.0.0.0:8080)\n\
            --gpio-pin <BCM|none>     Pi 5 BCM GPIO pin for touch button (default: 17 / Pin 11; 'none' to disable)\n\
            --gpio-chip <PATH>        Override GPIO chip path (default: auto-detect pinctrl-rp1)\n\
