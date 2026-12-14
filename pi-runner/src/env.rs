@@ -293,11 +293,28 @@ impl PiEnv {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
         }
         let tmp_path = path.with_extension("bin.tmp");
         {
-            let mut file = fs::File::create(&tmp_path)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            }
             let storage = self.store.storage();
             let total_pages = storage.num_pages();
             for page in 0..total_pages {
@@ -314,6 +331,11 @@ impl PiEnv {
             file.sync_all()?;
         }
         fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 
@@ -599,5 +621,82 @@ mod tests {
 
         assert!(approved, "Auto-UP with 220ms delay must approve across 100ms keepalive slices");
         assert!((2..=4).contains(&slices), "expected 2-4 slices, got {slices}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_persistent_store_and_scp_keys_preserve_0600_and_0700_dir() {
+        use crate::scp::certs::ScpKeySeeds;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("fidont_perm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("store.bin");
+        let scp_path = dir.join("scp_keys.bin");
+
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            50,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+
+        // Create and reopen store — permissions must remain 0600 and dir 0700.
+        let _env1 = PiEnv::new(Some(store_path.clone()), hid.clone(), control.clone()).unwrap();
+        drop(_env1);
+        let _env2 = PiEnv::new(Some(store_path.clone()), hid, control).unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let store_mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "state directory must be 0700");
+        assert_eq!(store_mode, 0o600, "store.bin must remain 0600 after reopen");
+
+        // Create and reload SCP keys — permissions must remain 0600.
+        let _seeds1 = ScpKeySeeds::load_or_create(Some(&scp_path)).unwrap();
+        let _seeds2 = ScpKeySeeds::load_or_create(Some(&scp_path)).unwrap();
+        let scp_mode = fs::metadata(&scp_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(scp_mode, 0o600, "scp_keys.bin must be 0600");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_requested_packed_attestation_does_not_alter_applied_metadata_before_commit() {
+        use crate::attestation::{BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
+
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            50,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let initial = PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P521,
+            cert_sig: CertSigAlg::Rsa4096,
+        };
+        let requested = PackedAttestationConfig {
+            batch_key: BatchKeyAlg::MlDsa87,
+            cert_sig: CertSigAlg::P256,
+        };
+        control.set_applied_packed_attestation(initial);
+
+        let mut ctap = opensk::Ctap::new(opensk::env::test::TestEnv::default());
+        control.update_get_info(ctap.get_info().unwrap());
+
+        let before_meta = control.mds3_metadata_json();
+        control.request_packed_attestation(requested);
+
+        // Before provisioning succeeds, applied config and metadata must stay on `initial`.
+        assert_eq!(control.packed_attestation(), initial);
+        assert_eq!(control.pending_packed_attestation(), Some(requested));
+        assert_eq!(control.mds3_metadata_json(), before_meta);
+
+        // After provisioning succeeds, promoting applied config updates metadata.
+        control.set_applied_packed_attestation(requested);
+        control.clear_pending_packed_attestation(requested);
+        assert_eq!(control.packed_attestation(), requested);
+        assert_eq!(control.pending_packed_attestation(), None);
+        assert_ne!(control.mds3_metadata_json(), before_meta);
     }
 }

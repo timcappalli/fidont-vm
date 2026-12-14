@@ -249,7 +249,8 @@ EOF
 rm -f "$ROOTFS/boot/vmlinuz-$KVER" "$ROOTFS/boot/initrd.img-$KVER" "$ROOTFS/boot/System.map-$KVER" "$ROOTFS/boot/config-$KVER"
 
 echo "==> [${ARCH}] Installing FIDOn't, VirtualHere, USB/IP scripts, and provisioned store..."
-install -d -m 0755 "$ROOTFS/usr/local/bin" "$ROOTFS/usr/local/sbin" "$ROOTFS/usr/local/etc/virtualhere" "$ROOTFS/var/lib/fidont"
+install -d -m 0755 "$ROOTFS/usr/local/bin" "$ROOTFS/usr/local/sbin" "$ROOTFS/usr/local/etc/virtualhere"
+install -d -m 0700 "$ROOTFS/var/lib/fidont"
 install -m 0755 "$FIDONT_BIN" "$ROOTFS/usr/local/bin/fidont-pi"
 install -m 0755 "$GADGET_SH" "$ROOTFS/usr/local/bin/fidont-usb-gadget.sh"
 
@@ -264,7 +265,7 @@ if [[ -f "$VH_BIN" ]]; then
   ln -sf vhusbd "$ROOTFS/usr/local/sbin/${VH_ARCH_LINK}"
 fi
 if [[ -f "$STORE_BIN" ]]; then
-  install -m 0644 "$STORE_BIN" "$ROOTFS/var/lib/fidont/store.bin"
+  install -m 0600 "$STORE_BIN" "$ROOTFS/var/lib/fidont/store.bin"
 fi
 
 cat > "$ROOTFS/usr/local/etc/virtualhere/config.ini" <<'EOF'

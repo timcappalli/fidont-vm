@@ -122,6 +122,11 @@ impl ScpKeySeeds {
         if let Some(p) = path
             && p.exists()
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+            }
             let bytes = fs::read(p)?;
             if let Some(parsed) = Self::from_bytes(&bytes) {
                 return Ok(parsed);
@@ -133,8 +138,37 @@ impl ScpKeySeeds {
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
-            fs::write(p, generated.to_bytes())?;
+            let tmp_path = p.with_extension("bin.tmp");
+            {
+                use std::io::Write as _;
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file = opts.open(&tmp_path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+                }
+                file.write_all(&generated.to_bytes())?;
+                file.sync_all()?;
+            }
+            fs::rename(&tmp_path, p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(p, fs::Permissions::from_mode(0o600))?;
+            }
         }
         Ok(generated)
     }

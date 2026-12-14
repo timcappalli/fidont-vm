@@ -42,10 +42,35 @@ impl OfflineStore {
     }
 
     fn save(&self, out_path: &Path) -> Result<(), String> {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
         let tmp_path = out_path.with_extension("bin.tmp");
         {
-            let mut file = fs::File::create(&tmp_path)
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
                 .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("Failed to chmod {}: {e}", tmp_path.display()))?;
+            }
             let storage = self.store.storage();
             let total_pages = storage.num_pages();
             for page in 0..total_pages {
@@ -59,6 +84,12 @@ impl OfflineStore {
         }
         fs::rename(&tmp_path, out_path)
             .map_err(|e| format!("rename to {} failed: {e}", out_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(out_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to chmod {}: {e}", out_path.display()))?;
+        }
         Ok(())
     }
 }

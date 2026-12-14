@@ -142,6 +142,7 @@ impl Drop for CcidReleaseGuard<'_> {
 
 type GetInfoProvider = Box<dyn Fn() -> Option<AuthenticatorGetInfoResponse> + Send + Sync>;
 type PersistAlgorithmsFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+type ApplyPackedAttestationFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 pub struct ControlState {
     up_mode: AtomicU8,
@@ -161,10 +162,11 @@ pub struct ControlState {
     pub factory_reset_requested: AtomicBool,
     algorithms_revision: AtomicU64,
     algorithms_persisted_revision: AtomicU64,
-    pub packed_attestation_dirty: AtomicBool,
     disabled_cred_algs: Mutex<Vec<i64>>,
     disabled_ps_algs: Mutex<Vec<i64>>,
-    packed_attestation: Mutex<PackedAttestationConfig>,
+    applied_packed_attestation: Mutex<PackedAttestationConfig>,
+    pending_packed_attestation: Mutex<Option<PackedAttestationConfig>>,
+    apply_packed_attestation_fn: Mutex<Option<ApplyPackedAttestationFn>>,
     pending_decision: Mutex<Option<(UpDecision, Instant)>>,
     last_event: Mutex<String>,
     active_scp: Mutex<String>,
@@ -201,10 +203,11 @@ impl ControlState {
             factory_reset_requested: AtomicBool::new(false),
             algorithms_revision: AtomicU64::new(0),
             algorithms_persisted_revision: AtomicU64::new(0),
-            packed_attestation_dirty: AtomicBool::new(false),
             disabled_cred_algs: Mutex::new(Vec::new()),
             disabled_ps_algs: Mutex::new(Vec::new()),
-            packed_attestation: Mutex::new(PackedAttestationConfig::default()),
+            applied_packed_attestation: Mutex::new(PackedAttestationConfig::default()),
+            pending_packed_attestation: Mutex::new(None),
+            apply_packed_attestation_fn: Mutex::new(None),
             pending_decision: Mutex::new(None),
             last_event: Mutex::new("Started".to_string()),
             active_scp: Mutex::new("none".to_string()),
@@ -785,19 +788,51 @@ impl ControlState {
         }
     }
 
+    /// Returns the currently applied (provisioned & persisted) packed attestation configuration.
     pub fn packed_attestation(&self) -> PackedAttestationConfig {
-        *self.packed_attestation.lock().unwrap()
+        *self.applied_packed_attestation.lock().unwrap()
     }
 
-    pub fn set_packed_attestation(&self, cfg: PackedAttestationConfig, mark_dirty: bool) {
-        *self.packed_attestation.lock().unwrap() = cfg;
-        if mark_dirty {
-            self.packed_attestation_dirty.store(true, Ordering::SeqCst);
-            self.record_event(&format!(
-                "Packed attestation set to batch={} / root+leaf={}",
-                cfg.batch_key.label(),
-                cfg.cert_sig.label()
-            ));
+    /// Records the applied packed attestation configuration (used at startup and only after
+    /// provisioning + sidecar persistence both succeed).
+    pub fn set_applied_packed_attestation(&self, cfg: PackedAttestationConfig) {
+        *self.applied_packed_attestation.lock().unwrap() = cfg;
+    }
+
+    /// Records a requested packed attestation change without modifying the applied/published
+    /// configuration until provisioning and persistence succeed.
+    pub fn request_packed_attestation(&self, cfg: PackedAttestationConfig) {
+        *self.pending_packed_attestation.lock().unwrap() = Some(cfg);
+        self.record_event(&format!(
+            "Packed attestation change requested: batch={} / root+leaf={}",
+            cfg.batch_key.label(),
+            cfg.cert_sig.label()
+        ));
+    }
+
+    pub fn pending_packed_attestation(&self) -> Option<PackedAttestationConfig> {
+        *self.pending_packed_attestation.lock().unwrap()
+    }
+
+    pub fn clear_pending_packed_attestation(&self, expected: PackedAttestationConfig) {
+        let mut guard = self.pending_packed_attestation.lock().unwrap();
+        if *guard == Some(expected) {
+            *guard = None;
+        }
+    }
+
+    pub fn set_apply_packed_attestation_fn<F>(&self, f: F)
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        *self.apply_packed_attestation_fn.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub fn try_apply_packed_attestation(&self) -> Result<(), String> {
+        if let Some(f) = self.apply_packed_attestation_fn.lock().unwrap().as_ref() {
+            f()
+        } else {
+            Ok(())
         }
     }
 
@@ -1493,14 +1528,18 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             };
             match (batch_res, sig_res) {
                 (Ok(batch_key), Ok(cert_sig)) => {
-                    control.set_packed_attestation(
-                        PackedAttestationConfig {
-                            batch_key,
-                            cert_sig,
-                        },
-                        true,
-                    );
-                    ("200 OK", "application/json", control.packed_attestation_json())
+                    control.request_packed_attestation(PackedAttestationConfig {
+                        batch_key,
+                        cert_sig,
+                    });
+                    match control.try_apply_packed_attestation() {
+                        Ok(()) => ("200 OK", "application/json", control.packed_attestation_json()),
+                        Err(err) => (
+                            "500 Internal Server Error",
+                            "application/json",
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                        ),
+                    }
                 }
                 (Err(e), _) | (_, Err(e)) => (
                     "400 Bad Request",

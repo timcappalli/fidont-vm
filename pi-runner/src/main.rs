@@ -270,6 +270,56 @@ fn persist_pending_algorithms(
     }
 }
 
+/// Single authoritative provisioning & persistence path for non-PQ packed attestation.
+/// Only promotes `cfg` to `applied_packed_attestation` (used by `/api/metadata` and `/api/attestation`)
+/// after key/certificate generation, OpenSK store persistence, AND sidecar config save all succeed.
+fn apply_pending_packed_attestation(
+    ctap: &mut Ctap<PiEnv>,
+    control: &ControlState,
+    store_path: &std::path::Path,
+) -> Result<(), String> {
+    let Some(cfg) = control.pending_packed_attestation() else {
+        return Ok(());
+    };
+
+    let result = (|| -> Result<_, String> {
+        let aaguid = ctap
+            .env()
+            .persist()
+            .aaguid()
+            .map_err(|err| format!("Failed to read AAGUID from store: {err:?}"))?;
+        let generated = generate_packed_attestation(cfg, &aaguid)
+            .map_err(|err| format!("Failed to generate packed attestation: {err}"))?;
+        apply_packed_attestation_to_persist(ctap.env().persist(), &generated)
+            .map_err(|err| format!("Failed to persist packed attestation: {err}"))?;
+        cfg.save(store_path)?;
+        Ok(generated)
+    })();
+
+    control.clear_pending_packed_attestation(cfg);
+    match result {
+        Ok(generated) => {
+            control.set_applied_packed_attestation(cfg);
+            control.update_snapshot(ctap.env().snapshot());
+            if let Ok(info) = ctap.get_info() {
+                control.update_get_info(info);
+            }
+            control.push_log(format!(
+                "[attestation] Applied non-PQ packed attestation: batch={} / root+leaf={} (leaf={}B, root={}B)",
+                cfg.batch_key.label(),
+                cfg.cert_sig.label(),
+                generated.leaf_cert_der.len(),
+                generated.root_cert_der.len(),
+            ));
+            Ok(())
+        }
+        Err(err) => {
+            control.push_log(format!("[attestation] {err}"));
+            Err(err)
+        }
+    }
+}
+
 fn main() {
     let args = parse_args();
     let control = Arc::new(ControlState::new(
@@ -302,9 +352,8 @@ fn main() {
     });
     let scp_material = Arc::new(ScpProvisionedMaterial::from_seeds(&scp_seeds));
     control.set_scp_trust_anchors_json(scp_material.trust_anchors_json());
-    control.set_packed_attestation(
+    control.set_applied_packed_attestation(
         PackedAttestationConfig::load_or_default(&args.store_path),
-        false,
     );
 
     let _http_handle = if let Some(addr) = args.http_addr.clone() {
@@ -377,6 +426,23 @@ fn main() {
         });
     }
 
+    // Immediate non-blocking provisioning hook for POST /api/attestation: applies and persists
+    // synchronously when CTAP is idle so errors propagate to HTTP 500 and applied metadata stays
+    // consistent; if CTAP is busy, leaves pending for the main loop while metadata keeps the
+    // currently applied configuration.
+    {
+        let ctap_for_att = ctap_shared.clone();
+        let ctrl_for_att = control.clone();
+        let store_path_for_att = args.store_path.clone();
+        control.set_apply_packed_attestation_fn(move || {
+            if let Ok(mut ctap) = ctap_for_att.try_lock() {
+                apply_pending_packed_attestation(&mut ctap, &ctrl_for_att, &store_path_for_att)
+            } else {
+                Ok(())
+            }
+        });
+    }
+
     // Spawn USB FunctionFS CCID smart-card worker (SCP11b + EXP-GP-KEM + FIDO2 AID A0000006472F0001)
     let _ccid_handle = args.ccid_ffs_dir.clone().map(|ffs_dir| {
         let dispatcher =
@@ -410,47 +476,9 @@ fn main() {
             let _ = persist_pending_algorithms(&mut ctap, &control);
         }
 
-        if control.packed_attestation_dirty.swap(false, Ordering::SeqCst) {
-            let cfg = control.packed_attestation();
+        if control.pending_packed_attestation().is_some() {
             let mut ctap = ctap_shared.lock().unwrap();
-            let aaguid_res = ctap.env().persist().aaguid();
-            match aaguid_res {
-                Ok(aaguid) => match generate_packed_attestation(cfg, &aaguid) {
-                    Ok(generated) => {
-                        match apply_packed_attestation_to_persist(ctap.env().persist(), &generated) {
-                            Ok(()) => {
-                                let _ = cfg.save(&args.store_path);
-                                control.update_snapshot(ctap.env().snapshot());
-                                if let Ok(info) = ctap.get_info() {
-                                    control.update_get_info(info);
-                                }
-                                control.push_log(format!(
-                                    "[attestation] Applied non-PQ packed attestation: batch={} / root+leaf={} (leaf={}B, root={}B)",
-                                    cfg.batch_key.label(),
-                                    cfg.cert_sig.label(),
-                                    generated.leaf_cert_der.len(),
-                                    generated.root_cert_der.len(),
-                                ));
-                            }
-                            Err(err) => {
-                                control.push_log(format!(
-                                    "[attestation] Failed to persist packed attestation: {err}"
-                                ));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        control.push_log(format!(
-                            "[attestation] Failed to generate packed attestation: {err}"
-                        ));
-                    }
-                },
-                Err(err) => {
-                    control.push_log(format!(
-                        "[attestation] Failed to read AAGUID from store: {err:?}"
-                    ));
-                }
-            }
+            let _ = apply_pending_packed_attestation(&mut ctap, &control, &args.store_path);
         }
 
         if control.factory_reset_requested.swap(false, Ordering::SeqCst) {

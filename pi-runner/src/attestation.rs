@@ -169,12 +169,55 @@ impl PackedAttestationConfig {
 
     pub fn save(&self, store_path: &Path) -> Result<(), String> {
         let path = Self::sidecar_path(store_path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
         let json = format!(
             "{{\"batch_key\":\"{}\",\"cert_sig\":\"{}\"}}\n",
             self.batch_key.as_str(),
             self.cert_sig.as_str()
         );
-        fs::write(&path, json).map_err(|e| format!("Failed to save {}: {e}", path.display()))
+        let tmp_path = path.with_extension("json.tmp");
+        {
+            use std::io::Write as _;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("Failed to chmod {}: {e}", tmp_path.display()))?;
+            }
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("Failed to sync {}: {e}", tmp_path.display()))?;
+        }
+        fs::rename(&tmp_path, &path)
+            .map_err(|e| format!("Failed to save {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
+        }
+        Ok(())
     }
 }
 
