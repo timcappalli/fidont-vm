@@ -26,6 +26,13 @@ const FUNCTIONFS_HAS_FS_DESC: u32 = 1;
 const FUNCTIONFS_HAS_HS_DESC: u32 = 2;
 const FUNCTIONFS_HAS_SS_DESC: u32 = 4;
 
+// Linux `enum usb_functionfs_event_type` (`<linux/usb/functionfs.h>`)
+const FFS_EVENT_UNBIND: u8 = 1;
+const FFS_EVENT_ENABLE: u8 = 2;
+const FFS_EVENT_DISABLE: u8 = 3;
+const FFS_EVENT_SETUP: u8 = 4;
+const FFS_EVENT_SIZE: usize = 12;
+
 /// Build the 54-byte USB Smart Card CCID Rev 1.10 class-specific descriptor (`bDescriptorType = 0x21`).
 pub fn build_ccid_class_descriptor() -> [u8; 54] {
     let mut d = [0u8; 54];
@@ -256,8 +263,6 @@ where
                         "[ccid] FunctionFS CCID interface active at {}",
                         ffs_dir.display()
                     ));
-                    // Best-effort notify slot 0 card present
-                    let _ = e.ep_int.try_clone().and_then(|mut f| f.write_all(&RDR_TO_PC_NOTIFY_SLOT_CHANGE));
                     e
                 }
                 Err(err) => {
@@ -276,6 +281,7 @@ where
             };
 
             accum.clear();
+            let mut ep_enabled = false;
 
             loop {
                 if control.shutdown.load(Ordering::Relaxed) {
@@ -288,8 +294,22 @@ where
                 {
                     break;
                 }
-                // Drain FunctionFS ep0 events (ENABLE/DISABLE/SUSPEND) so ep0 never stalls
-                drain_ep0_events(&mut eps._ep0);
+                // Handle FunctionFS ep0 events (ENABLE/DISABLE/SETUP) without ever closing ep0
+                // on transient USB bus resets or host re-enumeration.
+                match process_ep0_events(&mut eps._ep0, &mut eps.ep_int) {
+                    Ep0Transition::Enabled => {
+                        ep_enabled = true;
+                        accum.clear();
+                    }
+                    Ep0Transition::Disabled => {
+                        if ep_enabled {
+                            ep_enabled = false;
+                            accum.clear();
+                            card_handler.power_off();
+                        }
+                    }
+                    Ep0Transition::None => {}
+                }
 
                 let fd = eps.ep_out.as_raw_fd();
                 let mut pfd = libc::pollfd {
@@ -306,15 +326,32 @@ where
                     if err.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
+                    // Transient USB reset/disable: keep ep0 open so UDC does not disconnect!
+                    accum.clear();
+                    card_handler.power_off();
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                if (pfd.revents & libc::POLLNVAL) != 0 {
                     break;
                 }
-                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                    break;
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                    // USB endpoint temporarily disabled (e.g. during host enumeration/reset).
+                    // Never drop ep0 here or Linux f_fs will tear down the whole gadget.
+                    accum.clear();
+                    card_handler.power_off();
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
 
                 match eps.ep_out.read(&mut rx_buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        // Zero-length packet or temporary endpoint disable; keep ep0 open.
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
                     Ok(n) => {
+                        ep_enabled = true;
                         accum.extend_from_slice(&rx_buf[..n]);
                         // Check if full CCID frame (10 + dwLength) has arrived
                         while accum.len() >= 10 {
@@ -353,7 +390,7 @@ where
                                         match rx.recv_timeout(Duration::from_millis(800)) {
                                             Ok(r) => break r,
                                             Err(RecvTimeoutError::Timeout) => {
-                                                drain_ep0_events(&mut eps._ep0);
+                                                let _ = process_ep0_events(&mut eps._ep0, &mut eps.ep_int);
                                                 if let Ok(extra) = eps.ep_out.read(&mut rx_buf) {
                                                     if extra > 0 {
                                                         accum.extend_from_slice(&rx_buf[..extra]);
@@ -396,13 +433,27 @@ where
                             };
 
                             if link_broken || write_bulk_in(&mut eps.ep_in, &reply).is_err() {
+                                // Bulk IN failed (e.g. host reset); clear frame state but keep ep0 open.
                                 accum.clear();
+                                card_handler.power_off();
                                 break;
                             }
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(_) => break,
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ESHUTDOWN | libc::EPIPE | libc::ENODEV | libc::EINTR)) => {
+                        // Endpoint disabled during USB reset/re-enumeration: keep ep0 open.
+                        accum.clear();
+                        card_handler.power_off();
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    Err(_) => {
+                        accum.clear();
+                        card_handler.power_off();
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                 }
             }
 
@@ -417,13 +468,68 @@ where
     })
 }
 
-fn drain_ep0_events(ep0: &mut File) {
-    let mut ev_buf = [0u8; 48];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ep0Transition {
+    None,
+    Enabled,
+    Disabled,
+}
+
+/// Reads all pending 12-byte `usb_functionfs_event` records from `ep0`, notifies `ep_int`
+/// on `ENABLE`, and responds to CCID class `SETUP` control requests so macOS/Windows PC/SC
+/// drivers never stall or reset the USB device.
+fn process_ep0_events(ep0: &mut File, ep_int: &mut File) -> Ep0Transition {
+    let mut ev_buf = [0u8; FFS_EVENT_SIZE * 4];
+    let mut transition = Ep0Transition::None;
     while let Ok(n) = ep0.read(&mut ev_buf) {
-        if n == 0 {
+        if n < FFS_EVENT_SIZE {
             break;
         }
+        for chunk in ev_buf[..n].chunks_exact(FFS_EVENT_SIZE) {
+            let ev_type = chunk[8];
+            match ev_type {
+                FFS_EVENT_ENABLE => {
+                    transition = Ep0Transition::Enabled;
+                    let _ = ep_int.write(&RDR_TO_PC_NOTIFY_SLOT_CHANGE);
+                }
+                FFS_EVENT_DISABLE | FFS_EVENT_UNBIND => {
+                    transition = Ep0Transition::Disabled;
+                }
+                FFS_EVENT_SETUP => {
+                    let bm_req_type = chunk[0];
+                    let b_request = chunk[1];
+                    let w_length = u16::from_le_bytes([chunk[6], chunk[7]]) as usize;
+                    let is_in = (bm_req_type & 0x80) != 0;
+                    if is_in {
+                        // CCID class-specific IN requests:
+                        // 0x02 = GET_CLOCK_FREQUENCIES (4000 kHz), 0x03 = GET_DATA_RATES (307200 bps)
+                        match b_request {
+                            0x02 => {
+                                let data = 4000u32.to_le_bytes();
+                                let _ = ep0.write(&data[..w_length.min(data.len())]);
+                            }
+                            0x03 => {
+                                let data = 307_200u32.to_le_bytes();
+                                let _ = ep0.write(&data[..w_length.min(data.len())]);
+                            }
+                            _ => {
+                                // In FunctionFS, read() on an IN SETUP halts/stalls EP0 cleanly.
+                                let _ = ep0.read(&mut []);
+                            }
+                        }
+                    } else if w_length == 0 {
+                        // Zero-length OUT request (e.g. CCID ABORT 0x01): ACK status stage via 0-byte read.
+                        let _ = ep0.read(&mut []);
+                    } else {
+                        let mut sink = vec![0u8; w_length.min(1024)];
+                        let _ = ep0.read(&mut sink);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
+    transition
 }
 
 fn write_bulk_in(ep_in: &mut File, mut data: &[u8]) -> io::Result<()> {
