@@ -2,10 +2,13 @@
 """Package FIDOn't CTAP 2.3 disk images into UTM, VMware (.vmwarevm), OVA, and SHA256SUMS."""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
+import json
 import plistlib
 import shutil
 import subprocess
+import tomllib
 import uuid
 import zipfile
 from pathlib import Path
@@ -190,17 +193,131 @@ def build_vmware_and_ova(dist_dir: Path, arch: str) -> tuple[Path, Path]:
     return out_vm_zip, out_ova
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while chunk := fp.read(4 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_capture(cmd: list[str], cwd: Path) -> str:
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return ""
+    return res.stdout.strip()
+
+
+def run_cargo_audit(lockfile: Path, skip_audit: bool) -> dict:
+    if skip_audit:
+        return {"status": "skipped", "vulnerabilities": []}
+    if not shutil.which("cargo-audit"):
+        raise RuntimeError(
+            "cargo-audit is required for release packaging (install via 'cargo install cargo-audit', or pass --skip-audit)."
+        )
+    res = subprocess.run(
+        ["cargo", "audit", "--file", str(lockfile), "--json"],
+        capture_output=True,
+        text=True,
+    )
+    payload = {}
+    if res.stdout.strip():
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            payload = {"raw_stdout": res.stdout.strip()}
+    vulns = payload.get("vulnerabilities", {}).get("list", []) if isinstance(payload, dict) else []
+    if res.returncode != 0 or vulns:
+        ids = [v.get("advisory", {}).get("id", "unknown") for v in vulns]
+        raise RuntimeError(f"cargo audit rejected build with vulnerabilities: {ids or res.stderr.strip()}")
+    return {
+        "status": "passed",
+        "database_commit": payload.get("database", {}).get("commit", ""),
+        "advisory_count": payload.get("database", {}).get("advisory-count", 0),
+        "vulnerabilities": [],
+    }
+
+
+def write_release_manifest(
+    repo_root: Path,
+    dist_dir: Path,
+    files: list[Path],
+    skip_audit: bool = False,
+) -> Path:
+    pi_runner = repo_root / "pi-runner"
+    cargo_toml = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
+    cargo_lock = tomllib.loads((pi_runner / "Cargo.lock").read_text(encoding="utf-8"))
+    toolchain_path = pi_runner / "rust-toolchain.toml"
+    toolchain_toml = tomllib.loads(toolchain_path.read_text(encoding="utf-8")) if toolchain_path.is_file() else {}
+
+    opensk_dep = cargo_toml.get("dependencies", {}).get("opensk", {})
+    audit_info = run_cargo_audit(pi_runner / "Cargo.lock", skip_audit=skip_audit)
+
+    deps = sorted(
+        (
+            {
+                "name": pkg.get("name", ""),
+                "version": pkg.get("version", ""),
+                "source": pkg.get("source", "local"),
+            }
+            for pkg in cargo_lock.get("package", [])
+        ),
+        key=lambda d: (d["name"], d["version"]),
+    )
+
+    artifacts = []
+    for f in files:
+        if not f.is_file():
+            continue
+        artifacts.append(
+            {
+                "name": f.name,
+                "size_bytes": f.stat().st_size,
+                "sha256": sha256_file(f),
+            }
+        )
+
+    manifest = {
+        "schema_version": 1,
+        "release_version": cargo_toml.get("package", {}).get("version", ""),
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sources": {
+            "fidont_vm": {
+                "commit": run_capture(["git", "rev-parse", "HEAD"], repo_root),
+                "tag": run_capture(["git", "describe", "--tags", "--exact-match"], repo_root),
+                "branch": run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root),
+                "dirty": bool(run_capture(["git", "status", "--porcelain"], repo_root)),
+            },
+            "opensk": {
+                "git": opensk_dep.get("git", ""),
+                "rev": opensk_dep.get("rev", ""),
+                "branch": opensk_dep.get("branch", ""),
+            },
+        },
+        "toolchain": {
+            "rust_toolchain_channel": toolchain_toml.get("toolchain", {}).get("channel", ""),
+            "rust_toolchain_targets": toolchain_toml.get("toolchain", {}).get("targets", []),
+            "rustc_version": run_capture(["rustc", "--version", "--verbose"], pi_runner),
+            "cargo_version": run_capture(["cargo", "--version"], pi_runner),
+        },
+        "security_audit": audit_info,
+        "dependencies_count": len(deps),
+        "dependencies": deps,
+        "artifacts": artifacts,
+    }
+
+    manifest_path = dist_dir / "RELEASE_MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest_path
+
+
 def write_checksums(dist_dir: Path, files: list[Path]) -> Path:
     sums_path = dist_dir / "SHA256SUMS.txt"
     rows = []
     for f in files:
         if not f.is_file():
             continue
-        h = hashlib.sha256()
-        with f.open("rb") as fp:
-            while chunk := fp.read(4 * 1024 * 1024):
-                h.update(chunk)
-        rows.append(f"{h.hexdigest()}  {f.name}")
+        rows.append(f"{sha256_file(f)}  {f.name}")
     sums_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return sums_path
 
@@ -208,34 +325,57 @@ def write_checksums(dist_dir: Path, files: list[Path]) -> Path:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dist-dir", required=True)
+    ap.add_argument("--skip-audit", action="store_true", help="Skip cargo audit check (not for production releases)")
+    ap.add_argument("--manifest-only", action="store_true", help="Only generate RELEASE_MANIFEST.json and SHA256SUMS.txt for existing dist artifacts")
     args = ap.parse_args()
     dist_dir = Path(args.dist_dir).expanduser().resolve()
+    repo_root = Path(__file__).resolve().parent.parent
 
     release_files: list[Path] = []
-    for arch in ("arm64", "amd64"):
-        print(f"==> Packaging {arch} UTM bundle...")
-        utm_zip = build_utm_bundle(dist_dir, arch)
-        print(f"==> Packaging {arch} VMware (.vmwarevm.zip) + OVA...")
-        vmw_zip, ova = build_vmware_and_ova(dist_dir, arch)
-        qcow2_xz = dist_dir / f"FIDOnt-CTAP23-{arch}.qcow2.xz"
-        release_files.extend([utm_zip, vmw_zip, ova, qcow2_xz])
+    if args.manifest_only:
+        for name in (
+            "FIDOnt-CTAP23-arm64.utm.zip",
+            "FIDOnt-CTAP23-arm64.vmwarevm.zip",
+            "FIDOnt-CTAP23-arm64.ova",
+            "FIDOnt-CTAP23-arm64.qcow2.xz",
+            "FIDOnt-CTAP23-amd64.utm.zip",
+            "FIDOnt-CTAP23-amd64.vmwarevm.zip",
+            "FIDOnt-CTAP23-amd64.ova",
+            "FIDOnt-CTAP23-amd64.qcow2.xz",
+            "fidont-pi-bundle.tar.gz",
+            "fidont-tools.tar.gz",
+            "fidont_mds3_metadata.json",
+        ):
+            p = dist_dir / name
+            if p.is_file():
+                release_files.append(p)
+    else:
+        for arch in ("arm64", "amd64"):
+            print(f"==> Packaging {arch} UTM bundle...")
+            utm_zip = build_utm_bundle(dist_dir, arch)
+            print(f"==> Packaging {arch} VMware (.vmwarevm.zip) + OVA...")
+            vmw_zip, ova = build_vmware_and_ova(dist_dir, arch)
+            qcow2_xz = dist_dir / f"FIDOnt-CTAP23-{arch}.qcow2.xz"
+            release_files.extend([utm_zip, vmw_zip, ova, qcow2_xz])
 
-    for extra_name in ("fidont-pi-bundle.tar.gz", "fidont-tools.tar.gz"):
-        extra_src = Path("/Users/jbradley/AntiGravity project") / extra_name
-        if extra_src.is_file():
-            dst_extra = dist_dir / extra_src.name
-            shutil.copy2(extra_src, dst_extra)
-            release_files.append(dst_extra)
-        elif (dist_dir / extra_name).is_file():
-            release_files.append(dist_dir / extra_name)
+        for extra_name in ("fidont-pi-bundle.tar.gz", "fidont-tools.tar.gz"):
+            extra_src = Path("/Users/jbradley/AntiGravity project") / extra_name
+            if extra_src.is_file():
+                dst_extra = dist_dir / extra_src.name
+                shutil.copy2(extra_src, dst_extra)
+                release_files.append(dst_extra)
+            elif (dist_dir / extra_name).is_file():
+                release_files.append(dist_dir / extra_name)
 
-    mds_file = Path(__file__).resolve().parent.parent / "metadata" / "fidont_mds3_metadata.json"
-    if mds_file.is_file():
-        dst_mds = dist_dir / mds_file.name
-        shutil.copy2(mds_file, dst_mds)
-        release_files.append(dst_mds)
+        mds_file = repo_root / "metadata" / "fidont_mds3_metadata.json"
+        if mds_file.is_file():
+            dst_mds = dist_dir / mds_file.name
+            shutil.copy2(mds_file, dst_mds)
+            release_files.append(dst_mds)
 
-    sums = write_checksums(dist_dir, release_files)
+    manifest = write_release_manifest(repo_root, dist_dir, release_files, skip_audit=args.skip_audit)
+    print(f"==> Wrote {manifest}")
+    sums = write_checksums(dist_dir, release_files + [manifest])
     print(sums.read_text(encoding="utf-8"))
     return 0
 

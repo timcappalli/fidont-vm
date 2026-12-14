@@ -97,32 +97,35 @@ PY
 }
 
 # 1. Full Raspberry Pi & offline build bundle (fidont-pi-bundle.tar.gz)
+if [[ "${SKIP_AUDIT:-0}" != "1" ]]; then
+  if command -v cargo-audit >/dev/null 2>&1; then
+    echo "==> Auditing locked dependencies (cargo audit)..."
+    cargo audit --file "${SCRIPT_DIR}/Cargo.lock"
+  else
+    echo "ERROR: cargo-audit is required for release packaging (install via 'cargo install cargo-audit', or set SKIP_AUDIT=1 for local dev)." >&2
+    exit 1
+  fi
+fi
+
 BUNDLE_DIR="${STAGE_DIR}/fidont-pi-bundle"
-mkdir -p "${BUNDLE_DIR}/pi-runner" "${BUNDLE_DIR}/libraries"
+mkdir -p "${BUNDLE_DIR}/pi-runner"
 
 rsync -a \
   --exclude 'target/' \
+  --exclude 'vendor/' \
+  --exclude '.cargo/' \
   --exclude '.DS_Store' \
   "${SCRIPT_DIR}/" "${BUNDLE_DIR}/pi-runner/"
 
-rsync -a \
-  --exclude 'target/' \
-  --exclude '.git/' \
-  --exclude '.DS_Store' \
-  "${OPENSK_ROOT}/libraries/" "${BUNDLE_DIR}/libraries/"
-
-# Point staged Cargo.toml at bundled ../libraries/* so offline/remote bundle builds don't need git fetch
-python3 - "${BUNDLE_DIR}/pi-runner/Cargo.toml" <<'PY'
-import sys, pathlib
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text(encoding="utf-8")
-txt = txt.replace('opensk = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop",', 'opensk = { path = "../libraries/opensk",')
-txt = txt.replace('sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }', 'sk-cbor = { path = "../libraries/cbor" }')
-txt = txt.replace('ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop",', 'ml-dsa = { path = "../libraries/ml-dsa",')
-txt = txt.replace('ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }', 'ml-dsa = { path = "../libraries/ml-dsa" }')
-p.write_text(txt, encoding="utf-8")
-PY
-rm -f "${BUNDLE_DIR}/pi-runner/Cargo.lock"
+# Preserve Cargo.toml and Cargo.lock intact and vendor all crates.io + pinned git dependencies
+# so offline builds succeed deterministically via `cargo build --locked --offline`.
+echo "==> Vendoring locked dependencies for offline builds..."
+mkdir -p "${BUNDLE_DIR}/pi-runner/.cargo"
+(
+  cd "${BUNDLE_DIR}/pi-runner"
+  cargo vendor --locked --offline vendor > .cargo/config.toml 2>/dev/null \
+    || cargo vendor --locked vendor > .cargo/config.toml
+)
 
 populate_tools_and_certs "${BUNDLE_DIR}"
 

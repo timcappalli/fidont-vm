@@ -1,0 +1,58 @@
+name: Continuous Integration
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: 30 2 * * 2 # every Tuesday at 2:30 UTC
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-audit:
+    name: Cargo Audit (RUSTSEC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify OpenSK dependency is pinned to an exact commit rev
+        run: |
+          if grep -E 've7jtb/OpenSK\.git.*branch\s*=' pi-runner/Cargo.toml; then
+            echo "ERROR: pi-runner/Cargo.toml must pin OpenSK via 'rev = \"<40-char-sha>\"', not 'branch ='." >&2
+            exit 1
+          fi
+      - name: Run cargo audit on pi-runner/Cargo.lock
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          lockfile-path: pi-runner/Cargo.lock
+
+  build-and-test:
+    name: Locked Build, Test & Offline Vendor Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show
+        working-directory: pi-runner
+      - name: Run locked unit tests
+        run: cargo test --locked --lib
+        working-directory: pi-runner
+      - name: Build locked release binaries
+        run: cargo build --release --locked --bin fidont-pi --bin fidont-provision-store
+        working-directory: pi-runner
+      - name: Verify offline vendored build
+        run: |
+          mkdir -p .cargo
+          cargo vendor --locked vendor > .cargo/config.toml
+          cargo check --locked --offline --bins --tests
+        working-directory: pi-runner

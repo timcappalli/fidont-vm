@@ -77,14 +77,20 @@ if [[ -x "$PREBUILT" ]] && uname -m | grep -qiE "^(aarch64|arm64)$" && head -c 2
   install -m 0755 "$PREBUILT" /usr/local/bin/fidont-pi
 else
   CARGO_BIN="${BUILD_HOME}/.cargo/bin/cargo"
+  TOOLCHAIN_CHANNEL="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' "${RUNNER_DIR}/rust-toolchain.toml" 2>/dev/null | head -n1)"
+  TOOLCHAIN_CHANNEL="${TOOLCHAIN_CHANNEL:-1.99.1}"
   if [[ ! -x "$CARGO_BIN" ]]; then
-    echo "==> Installing rustup + nightly toolchain for ${BUILD_USER}..."
+    echo "==> Installing rustup + pinned Rust toolchain (${TOOLCHAIN_CHANNEL}) for ${BUILD_USER}..."
     apt-get update -qq
     apt-get install -y -qq curl build-essential pkg-config
-    su - "$BUILD_USER" -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly'
+    su - "$BUILD_USER" -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${TOOLCHAIN_CHANNEL}"
   fi
-  echo "==> Building fidont-pi natively (release mode, opt-level=3)..."
-  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${RUNNER_DIR}\" && cargo +nightly build --release --bin fidont-pi"
+  CARGO_OFFLINE_FLAG=""
+  if [[ -d "${RUNNER_DIR}/vendor" && -f "${RUNNER_DIR}/.cargo/config.toml" ]]; then
+    CARGO_OFFLINE_FLAG="--offline"
+  fi
+  echo "==> Building fidont-pi natively (release mode, --locked ${CARGO_OFFLINE_FLAG})..."
+  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${RUNNER_DIR}\" && cargo build --release --locked ${CARGO_OFFLINE_FLAG} --bin fidont-pi"
   install -m 0755 "${RUNNER_DIR}/target/release/fidont-pi" /usr/local/bin/fidont-pi
 fi
 
