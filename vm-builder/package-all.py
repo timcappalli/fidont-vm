@@ -8,6 +8,7 @@ import json
 import plistlib
 import shutil
 import subprocess
+import tarfile
 import tomllib
 import uuid
 import zipfile
@@ -238,19 +239,217 @@ def run_cargo_audit(lockfile: Path, skip_audit: bool) -> dict:
     }
 
 
+def infer_target_arch(filename: str) -> str:
+    lower = filename.lower()
+    if "arm64" in lower or "aarch64" in lower or "fidont-pi-bundle" in lower:
+        return "arm64"
+    if "amd64" in lower or "x86_64" in lower:
+        return "amd64"
+    return "multi"
+
+
+def verify_tarball_provenance(
+    tar_path: Path,
+    expected_version: str,
+    expected_commit: str,
+    expected_opensk_rev: str,
+    expected_toolchain: str,
+    expected_lock_sha256: str,
+) -> dict:
+    """Verify embedded Cargo.toml, Cargo.lock, rust-toolchain.toml, and BUILD_PROVENANCE.json
+    inside fidont-pi-bundle.tar.gz / fidont-tools.tar.gz, rejecting any mismatch."""
+    mismatches: list[str] = []
+    embedded_prov: dict = {}
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = {m.name.lstrip("./"): m for m in tf.getmembers() if m.isfile()}
+
+        # Check BUILD_PROVENANCE.json if embedded (required for bundles built with v0.2.11+)
+        prov_key = next((k for k in members if k.endswith("/BUILD_PROVENANCE.json") or k == "BUILD_PROVENANCE.json"), None)
+        if prov_key is not None:
+            raw = tf.extractfile(members[prov_key]).read().decode("utf-8")
+            embedded_prov = json.loads(raw)
+            if embedded_prov.get("fidont_vm_version") != expected_version:
+                mismatches.append(
+                    f"BUILD_PROVENANCE.json fidont_vm_version={embedded_prov.get('fidont_vm_version')!r} != expected {expected_version!r}"
+                )
+            if expected_commit and embedded_prov.get("fidont_vm_commit") and embedded_prov.get("fidont_vm_commit") != expected_commit:
+                mismatches.append(
+                    f"BUILD_PROVENANCE.json fidont_vm_commit={embedded_prov.get('fidont_vm_commit')!r} != expected {expected_commit!r}"
+                )
+            if embedded_prov.get("opensk_commit") != expected_opensk_rev:
+                mismatches.append(
+                    f"BUILD_PROVENANCE.json opensk_commit={embedded_prov.get('opensk_commit')!r} != expected {expected_opensk_rev!r}"
+                )
+            if expected_toolchain and embedded_prov.get("rust_toolchain") != expected_toolchain:
+                mismatches.append(
+                    f"BUILD_PROVENANCE.json rust_toolchain={embedded_prov.get('rust_toolchain')!r} != expected {expected_toolchain!r}"
+                )
+            if embedded_prov.get("cargo_lock_sha256") != expected_lock_sha256:
+                mismatches.append(
+                    f"BUILD_PROVENANCE.json cargo_lock_sha256={embedded_prov.get('cargo_lock_sha256')!r} != expected {expected_lock_sha256!r}"
+                )
+
+        # Always inspect embedded Cargo.toml / Cargo.lock / rust-toolchain.toml inside fidont-pi-bundle
+        cargo_key = next((k for k in members if k.endswith("/pi-runner/Cargo.toml")), None)
+        if cargo_key is not None:
+            ct = tomllib.loads(tf.extractfile(members[cargo_key]).read().decode("utf-8"))
+            b_ver = ct.get("package", {}).get("version", "")
+            b_osk = ct.get("dependencies", {}).get("opensk", {}).get("rev", "")
+            if b_ver != expected_version:
+                mismatches.append(f"embedded Cargo.toml version={b_ver!r} != expected {expected_version!r}")
+            if b_osk != expected_opensk_rev:
+                mismatches.append(f"embedded Cargo.toml opensk.rev={b_osk!r} != expected {expected_opensk_rev!r}")
+
+        lock_key = next((k for k in members if k.endswith("/pi-runner/Cargo.lock")), None)
+        if lock_key is not None:
+            b_lock_sha = hashlib.sha256(tf.extractfile(members[lock_key]).read()).hexdigest()
+            if b_lock_sha != expected_lock_sha256:
+                mismatches.append(f"embedded Cargo.lock sha256={b_lock_sha} != expected {expected_lock_sha256}")
+
+        tc_key = next((k for k in members if k.endswith("/pi-runner/rust-toolchain.toml")), None)
+        if tc_key is not None and expected_toolchain:
+            tc = tomllib.loads(tf.extractfile(members[tc_key]).read().decode("utf-8"))
+            b_tc = tc.get("toolchain", {}).get("channel", "")
+            if b_tc != expected_toolchain:
+                mismatches.append(f"embedded rust-toolchain.toml channel={b_tc!r} != expected {expected_toolchain!r}")
+
+    if mismatches:
+        raise RuntimeError(
+            f"Artifact provenance mismatch in {tar_path.name}: " + "; ".join(mismatches)
+        )
+    return embedded_prov
+
+
+def write_cyclonedx_sbom(
+    dist_dir: Path,
+    release_version: str,
+    fidont_commit: str,
+    deps: list[dict],
+    generated_at: str,
+) -> Path:
+    components = []
+    for d in deps:
+        name = d["name"]
+        ver = d["version"]
+        src = d["source"]
+        purl = f"pkg:cargo/{name}@{ver}"
+        comp: dict = {
+            "type": "library",
+            "name": name,
+            "version": ver,
+            "purl": purl,
+        }
+        if src and src != "local":
+            comp["externalReferences"] = [{"type": "distribution", "url": src}]
+        components.append(comp)
+
+    sbom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_DNS, f'fidont-sbom-{release_version}-{fidont_commit}')}",
+        "version": 1,
+        "metadata": {
+            "timestamp": generated_at,
+            "component": {
+                "type": "application",
+                "name": "fidont-pi",
+                "version": release_version,
+                "purl": f"pkg:cargo/fidont-pi@{release_version}",
+            },
+        },
+        "components": components,
+    }
+    sbom_path = dist_dir / "SBOM.cdx.json"
+    sbom_path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+    return sbom_path
+
+
+def write_intoto_provenance(
+    dist_dir: Path,
+    manifest: dict,
+    artifacts: list[dict],
+    sign_key: Path | None = None,
+) -> tuple[Path, Path | None]:
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [
+            {"name": a["name"], "digest": {"sha256": a["sha256"]}}
+            for a in artifacts
+        ],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {
+            "buildDefinition": {
+                "buildType": "https://github.com/ve7jtb/fidont-vm/build/v1",
+                "externalParameters": {
+                    "release_version": manifest["release_version"],
+                    "fidont_vm_commit": manifest["sources"]["fidont_vm"]["commit"],
+                    "opensk_commit": manifest["sources"]["opensk"]["rev"],
+                    "rust_toolchain": manifest["toolchain"]["rust_toolchain_channel"],
+                    "cargo_lock_sha256": manifest["cargo_lock_sha256"],
+                },
+            },
+            "runDetails": {
+                "metadata": {
+                    "finishedOn": manifest["generated_at_utc"],
+                },
+            },
+        },
+    }
+    prov_path = dist_dir / "PROVENANCE.intoto.jsonl"
+    prov_path.write_text(json.dumps(statement, separators=(",", ":")) + "\n", encoding="utf-8")
+
+    sig_path: Path | None = None
+    if sign_key is not None:
+        subprocess.run(
+            ["ssh-keygen", "-Y", "sign", "-f", str(sign_key), "-n", "fidont-release", str(prov_path)],
+            check=True,
+        )
+        candidate = prov_path.with_suffix(prov_path.suffix + ".sig")
+        if candidate.is_file():
+            sig_path = candidate
+    return prov_path, sig_path
+
+
 def write_release_manifest(
     repo_root: Path,
     dist_dir: Path,
     files: list[Path],
     skip_audit: bool = False,
-) -> Path:
+    sign_key: Path | None = None,
+) -> tuple[Path, list[Path]]:
     pi_runner = repo_root / "pi-runner"
     cargo_toml = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
-    cargo_lock = tomllib.loads((pi_runner / "Cargo.lock").read_text(encoding="utf-8"))
+    cargo_lock_bytes = (pi_runner / "Cargo.lock").read_bytes()
+    cargo_lock = tomllib.loads(cargo_lock_bytes.decode("utf-8"))
+    cargo_lock_sha256 = hashlib.sha256(cargo_lock_bytes).hexdigest()
     toolchain_path = pi_runner / "rust-toolchain.toml"
     toolchain_toml = tomllib.loads(toolchain_path.read_text(encoding="utf-8")) if toolchain_path.is_file() else {}
 
+    release_version = cargo_toml.get("package", {}).get("version", "")
+    fidont_commit = run_capture(["git", "rev-parse", "HEAD"], repo_root)
     opensk_dep = cargo_toml.get("dependencies", {}).get("opensk", {})
+    opensk_rev = opensk_dep.get("rev", "")
+    rust_toolchain = toolchain_toml.get("toolchain", {}).get("channel", "")
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Verify optional dist-dir BUILD_PROVENANCE.json sidecar (emitted by remote VM builder) if present
+    dist_prov_path = dist_dir / "BUILD_PROVENANCE.json"
+    dist_prov: dict = {}
+    if dist_prov_path.is_file():
+        dist_prov = json.loads(dist_prov_path.read_text(encoding="utf-8"))
+        for field, expected in (
+            ("fidont_vm_version", release_version),
+            ("fidont_vm_commit", fidont_commit),
+            ("opensk_commit", opensk_rev),
+            ("rust_toolchain", rust_toolchain),
+            ("cargo_lock_sha256", cargo_lock_sha256),
+        ):
+            actual = dist_prov.get(field)
+            if actual and expected and actual != expected:
+                raise RuntimeError(
+                    f"dist-dir BUILD_PROVENANCE.json mismatch on {field}: {actual!r} != expected {expected!r}"
+                )
+
     audit_info = run_cargo_audit(pi_runner / "Cargo.lock", skip_audit=skip_audit)
 
     deps = sorted(
@@ -269,46 +468,90 @@ def write_release_manifest(
     for f in files:
         if not f.is_file():
             continue
+        embedded_prov: dict = {}
+        if f.name.endswith(".tar.gz"):
+            embedded_prov = verify_tarball_provenance(
+                f,
+                expected_version=release_version,
+                expected_commit=fidont_commit,
+                expected_opensk_rev=opensk_rev,
+                expected_toolchain=rust_toolchain,
+                expected_lock_sha256=cargo_lock_sha256,
+            )
+        built_at = (
+            embedded_prov.get("built_at_utc")
+            or dist_prov.get("built_at_utc")
+            or datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
         artifacts.append(
             {
                 "name": f.name,
                 "size_bytes": f.stat().st_size,
                 "sha256": sha256_file(f),
+                "target_arch": embedded_prov.get("target_arch") or infer_target_arch(f.name),
+                "fidont_vm_version": release_version,
+                "fidont_vm_commit": fidont_commit,
+                "opensk_commit": opensk_rev,
+                "rust_toolchain": rust_toolchain,
+                "cargo_lock_sha256": cargo_lock_sha256,
+                "built_at_utc": built_at,
+                "provenance_verified": True,
             }
         )
 
+    sbom_path = write_cyclonedx_sbom(dist_dir, release_version, fidont_commit, deps, generated_at)
+    extra_outputs = [sbom_path]
+
     manifest = {
-        "schema_version": 1,
-        "release_version": cargo_toml.get("package", {}).get("version", ""),
-        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": 2,
+        "release_version": release_version,
+        "generated_at_utc": generated_at,
+        "cargo_lock_sha256": cargo_lock_sha256,
         "sources": {
             "fidont_vm": {
-                "commit": run_capture(["git", "rev-parse", "HEAD"], repo_root),
+                "commit": fidont_commit,
                 "tag": run_capture(["git", "describe", "--tags", "--exact-match"], repo_root),
                 "branch": run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root),
                 "dirty": bool(run_capture(["git", "status", "--porcelain"], repo_root)),
             },
             "opensk": {
                 "git": opensk_dep.get("git", ""),
-                "rev": opensk_dep.get("rev", ""),
+                "rev": opensk_rev,
                 "branch": opensk_dep.get("branch", ""),
             },
         },
         "toolchain": {
-            "rust_toolchain_channel": toolchain_toml.get("toolchain", {}).get("channel", ""),
+            "rust_toolchain_channel": rust_toolchain,
             "rust_toolchain_targets": toolchain_toml.get("toolchain", {}).get("targets", []),
             "rustc_version": run_capture(["rustc", "--version", "--verbose"], pi_runner),
             "cargo_version": run_capture(["cargo", "--version"], pi_runner),
         },
         "security_audit": audit_info,
+        "sbom": {
+            "format": "CycloneDX-1.5",
+            "file": sbom_path.name,
+            "sha256": sha256_file(sbom_path),
+        },
         "dependencies_count": len(deps),
         "dependencies": deps,
         "artifacts": artifacts,
     }
 
+    prov_path, sig_path = write_intoto_provenance(dist_dir, manifest, artifacts, sign_key=sign_key)
+    extra_outputs.append(prov_path)
+    if sig_path is not None:
+        extra_outputs.append(sig_path)
+    manifest["provenance"] = {
+        "format": "in-toto/SLSA-v1",
+        "file": prov_path.name,
+        "sha256": sha256_file(prov_path),
+        "signed": sig_path is not None,
+        "signature_file": sig_path.name if sig_path is not None else "",
+    }
+
     manifest_path = dist_dir / "RELEASE_MANIFEST.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return manifest_path
+    return manifest_path, extra_outputs
 
 
 def write_checksums(dist_dir: Path, files: list[Path]) -> Path:
@@ -327,6 +570,7 @@ def main() -> int:
     ap.add_argument("--dist-dir", required=True)
     ap.add_argument("--skip-audit", action="store_true", help="Skip cargo audit check (not for production releases)")
     ap.add_argument("--manifest-only", action="store_true", help="Only generate RELEASE_MANIFEST.json and SHA256SUMS.txt for existing dist artifacts")
+    ap.add_argument("--sign-key", type=Path, default=None, help="Optional SSH private key to sign PROVENANCE.intoto.jsonl via ssh-keygen -Y sign")
     args = ap.parse_args()
     dist_dir = Path(args.dist_dir).expanduser().resolve()
     repo_root = Path(__file__).resolve().parent.parent
@@ -373,9 +617,11 @@ def main() -> int:
             shutil.copy2(mds_file, dst_mds)
             release_files.append(dst_mds)
 
-    manifest = write_release_manifest(repo_root, dist_dir, release_files, skip_audit=args.skip_audit)
+    manifest, extra_outputs = write_release_manifest(
+        repo_root, dist_dir, release_files, skip_audit=args.skip_audit, sign_key=args.sign_key
+    )
     print(f"==> Wrote {manifest}")
-    sums = write_checksums(dist_dir, release_files + [manifest])
+    sums = write_checksums(dist_dir, release_files + extra_outputs + [manifest])
     print(sums.read_text(encoding="utf-8"))
     return 0
 

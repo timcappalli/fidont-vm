@@ -245,7 +245,7 @@ impl CtapSmartCardDispatcher {
                 match rx.recv_timeout(Duration::from_millis(60)) {
                     Ok(resp) => {
                         if let Ok(mut guard) = self.ctap.try_lock() {
-                            self.control.update_snapshot(guard.env().snapshot());
+                            self.control.commit_state_snapshot(guard.env().snapshot(), guard.get_info().ok());
                         }
                         self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
                         return (resp, sw::SUCCESS);
@@ -266,7 +266,7 @@ impl CtapSmartCardDispatcher {
             let resp = {
                 let mut guard = self.ctap.lock().unwrap();
                 let r = guard.process_apdu_cbor(&data);
-                self.control.update_snapshot(guard.env().snapshot());
+                self.control.commit_state_snapshot(guard.env().snapshot(), guard.get_info().ok());
                 r
             };
             self.finish_ctap_log(&label, &resp, t0.elapsed().as_secs_f64() * 1000.0);
@@ -292,7 +292,7 @@ impl CtapSmartCardDispatcher {
                     .recv_timeout(Duration::from_millis(250))
                     .unwrap_or_else(|_| vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8]);
                 if let Ok(mut guard) = self.ctap.try_lock() {
-                    self.control.update_snapshot(guard.env().snapshot());
+                    self.control.commit_state_snapshot(guard.env().snapshot(), guard.get_info().ok());
                 }
                 self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
                 return (resp, sw::SUCCESS);
@@ -300,7 +300,7 @@ impl CtapSmartCardDispatcher {
             match rx.recv_timeout(Duration::from_millis(60)) {
                 Ok(resp) => {
                     if let Ok(mut guard) = self.ctap.try_lock() {
-                        self.control.update_snapshot(guard.env().snapshot());
+                        self.control.commit_state_snapshot(guard.env().snapshot(), guard.get_info().ok());
                     }
                     self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
                     return (resp, sw::SUCCESS);
@@ -341,7 +341,7 @@ impl CtapSmartCardDispatcher {
             }
             return match res {
                 Ok(payload) => {
-                    self.control.update_snapshot(guard.env().snapshot());
+                    self.control.commit_state_snapshot(guard.env().snapshot(), guard.get_info().ok());
                     (payload, sw::SUCCESS)
                 }
                 Err(err_code) => (Vec::new(), u16::from(err_code)),

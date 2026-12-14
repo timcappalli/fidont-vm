@@ -144,6 +144,31 @@ type GetInfoProvider = Box<dyn Fn() -> Option<AuthenticatorGetInfoResponse> + Se
 type PersistAlgorithmsFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 type ApplyPackedAttestationFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// Single atomic, committed view of the authenticator's persisted state.
+/// All read consumers (`GetInfo`, MDS3 metadata, Dashboard status, Attestation info,
+/// and Algorithm status) read from this single committed snapshot so they can never
+/// observe torn or unpersisted state.
+#[derive(Clone, Debug)]
+pub struct CommittedAuthenticatorState {
+    pub snapshot: AuthenticatorSnapshot,
+    pub get_info: Option<AuthenticatorGetInfoResponse>,
+    pub packed_attestation: PackedAttestationConfig,
+    pub disabled_cred_algs: Vec<i64>,
+    pub disabled_ps_algs: Vec<i64>,
+}
+
+impl Default for CommittedAuthenticatorState {
+    fn default() -> Self {
+        Self {
+            snapshot: AuthenticatorSnapshot::default(),
+            get_info: None,
+            packed_attestation: PackedAttestationConfig::default(),
+            disabled_cred_algs: Vec::new(),
+            disabled_ps_algs: Vec::new(),
+        }
+    }
+}
+
 pub struct ControlState {
     up_mode: AtomicU8,
     ccid_policy: AtomicU8,
@@ -160,11 +185,8 @@ pub struct ControlState {
     pub ccid_fds_open: AtomicBool,
     pub cold_boot_requested: AtomicBool,
     pub factory_reset_requested: AtomicBool,
-    algorithms_revision: AtomicU64,
-    algorithms_persisted_revision: AtomicU64,
-    disabled_cred_algs: Mutex<Vec<i64>>,
-    disabled_ps_algs: Mutex<Vec<i64>>,
-    applied_packed_attestation: Mutex<PackedAttestationConfig>,
+    committed: Mutex<CommittedAuthenticatorState>,
+    pending_algorithms: Mutex<Option<(Vec<i64>, Vec<i64>)>>,
     pending_packed_attestation: Mutex<Option<PackedAttestationConfig>>,
     apply_packed_attestation_fn: Mutex<Option<ApplyPackedAttestationFn>>,
     pending_decision: Mutex<Option<(UpDecision, Instant)>>,
@@ -172,8 +194,6 @@ pub struct ControlState {
     active_scp: Mutex<String>,
     scp_trust_anchors_json: Mutex<String>,
     gpio_button_info: Mutex<Option<String>>,
-    snapshot: Mutex<AuthenticatorSnapshot>,
-    latest_get_info: Mutex<Option<AuthenticatorGetInfoResponse>>,
     get_info_provider: Mutex<Option<GetInfoProvider>>,
     persist_algorithms_fn: Mutex<Option<PersistAlgorithmsFn>>,
     logs: Mutex<LogRing>,
@@ -201,11 +221,8 @@ impl ControlState {
             ccid_fds_open: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
             factory_reset_requested: AtomicBool::new(false),
-            algorithms_revision: AtomicU64::new(0),
-            algorithms_persisted_revision: AtomicU64::new(0),
-            disabled_cred_algs: Mutex::new(Vec::new()),
-            disabled_ps_algs: Mutex::new(Vec::new()),
-            applied_packed_attestation: Mutex::new(PackedAttestationConfig::default()),
+            committed: Mutex::new(CommittedAuthenticatorState::default()),
+            pending_algorithms: Mutex::new(None),
             pending_packed_attestation: Mutex::new(None),
             apply_packed_attestation_fn: Mutex::new(None),
             pending_decision: Mutex::new(None),
@@ -213,8 +230,6 @@ impl ControlState {
             active_scp: Mutex::new("none".to_string()),
             scp_trust_anchors_json: Mutex::new("{}".to_string()),
             gpio_button_info: Mutex::new(None),
-            snapshot: Mutex::new(AuthenticatorSnapshot::default()),
-            latest_get_info: Mutex::new(None),
             get_info_provider: Mutex::new(None),
             persist_algorithms_fn: Mutex::new(None),
             logs: Mutex::new(LogRing::default()),
@@ -232,30 +247,48 @@ impl ControlState {
         *self.touchly.lock().unwrap() = Arc::new(TouchlyManager::new(dir, self.gadget_script.clone()));
     }
 
+    pub fn committed_state(&self) -> CommittedAuthenticatorState {
+        self.committed.lock().unwrap().clone()
+    }
+
     pub fn sync_algorithms_from_store(&self, cred: Vec<i64>, ps: Vec<i64>) {
-        *self.disabled_cred_algs.lock().unwrap() = cred;
-        *self.disabled_ps_algs.lock().unwrap() = ps;
-        let rev = self.algorithms_revision.load(Ordering::SeqCst);
-        self.algorithms_persisted_revision.store(rev, Ordering::SeqCst);
+        let mut guard = self.committed.lock().unwrap();
+        guard.disabled_cred_algs = cred;
+        guard.disabled_ps_algs = ps;
+        *self.pending_algorithms.lock().unwrap() = None;
     }
 
-    pub fn mark_algorithms_pending(&self) {
-        self.algorithms_revision.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn pending_algorithms_revision(&self) -> Option<u64> {
-        let rev = self.algorithms_revision.load(Ordering::SeqCst);
-        let persisted = self.algorithms_persisted_revision.load(Ordering::SeqCst);
-        if rev != persisted { Some(rev) } else { None }
+    pub fn pending_algorithms(&self) -> Option<(Vec<i64>, Vec<i64>)> {
+        self.pending_algorithms.lock().unwrap().clone()
     }
 
     pub fn has_pending_algorithms(&self) -> bool {
-        self.pending_algorithms_revision().is_some()
+        self.pending_algorithms.lock().unwrap().is_some()
     }
 
-    pub fn mark_algorithms_persisted(&self, persisted_rev: u64) {
-        self.algorithms_persisted_revision
-            .store(persisted_rev, Ordering::SeqCst);
+    pub fn clear_pending_algorithms(&self, expected: &(Vec<i64>, Vec<i64>)) {
+        let mut guard = self.pending_algorithms.lock().unwrap();
+        if guard.as_ref() == Some(expected) {
+            *guard = None;
+        }
+    }
+
+    /// Atomically commits newly persisted algorithm lists together with the resulting
+    /// authenticator snapshot and `GetInfo` response.
+    pub fn commit_algorithms(
+        &self,
+        cred: Vec<i64>,
+        ps: Vec<i64>,
+        snap: AuthenticatorSnapshot,
+        get_info: Option<AuthenticatorGetInfoResponse>,
+    ) {
+        let mut guard = self.committed.lock().unwrap();
+        guard.disabled_cred_algs = cred;
+        guard.disabled_ps_algs = ps;
+        guard.snapshot = snap;
+        if let Some(info) = get_info {
+            guard.get_info = Some(info);
+        }
     }
 
     pub fn set_persist_algorithms_fn<F>(&self, f: F)
@@ -274,19 +307,28 @@ impl ControlState {
     }
 
     pub fn set_cred_algs_from_store(&self, cred: Vec<i64>) {
-        *self.disabled_cred_algs.lock().unwrap() = cred;
+        self.committed.lock().unwrap().disabled_cred_algs = cred;
     }
 
     pub fn set_ps_algs_from_store(&self, ps: Vec<i64>) {
-        *self.disabled_ps_algs.lock().unwrap() = ps;
+        self.committed.lock().unwrap().disabled_ps_algs = ps;
     }
 
     pub fn disabled_cred_algs(&self) -> Vec<i64> {
-        self.disabled_cred_algs.lock().unwrap().clone()
+        self.committed.lock().unwrap().disabled_cred_algs.clone()
     }
 
     pub fn disabled_ps_algs(&self) -> Vec<i64> {
-        self.disabled_ps_algs.lock().unwrap().clone()
+        self.committed.lock().unwrap().disabled_ps_algs.clone()
+    }
+
+    fn current_requested_algorithms(&self) -> (Vec<i64>, Vec<i64>) {
+        if let Some(pending) = self.pending_algorithms.lock().unwrap().clone() {
+            pending
+        } else {
+            let guard = self.committed.lock().unwrap();
+            (guard.disabled_cred_algs.clone(), guard.disabled_ps_algs.clone())
+        }
     }
 
     pub fn set_algorithm_enabled(
@@ -303,13 +345,13 @@ impl ControlState {
                 if !valid {
                     return Err(format!("Unknown credential COSE algorithm: {alg}"));
                 }
-                let mut list = self.disabled_cred_algs.lock().unwrap();
+                let (mut cred, ps) = self.current_requested_algorithms();
                 if enabled {
-                    list.retain(|&a| a != alg);
-                } else if !list.contains(&alg) {
-                    list.push(alg);
+                    cred.retain(|&a| a != alg);
+                } else if !cred.contains(&alg) {
+                    cred.push(alg);
                 }
-                self.mark_algorithms_pending();
+                *self.pending_algorithms.lock().unwrap() = Some((cred, ps));
                 self.record_event(&format!(
                     "Credential algorithm {} ({alg}) {}",
                     cred_alg_meta(alg).0,
@@ -321,13 +363,13 @@ impl ControlState {
                 if !opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(&alg) {
                     return Err(format!("Unknown previewSign COSE algorithm: {alg}"));
                 }
-                let mut list = self.disabled_ps_algs.lock().unwrap();
+                let (cred, mut ps) = self.current_requested_algorithms();
                 if enabled {
-                    list.retain(|&a| a != alg);
-                } else if !list.contains(&alg) {
-                    list.push(alg);
+                    ps.retain(|&a| a != alg);
+                } else if !ps.contains(&alg) {
+                    ps.push(alg);
                 }
-                self.mark_algorithms_pending();
+                *self.pending_algorithms.lock().unwrap() = Some((cred, ps));
                 self.record_event(&format!(
                     "previewSign algorithm {} ({alg}) {}",
                     preview_sign_alg_meta(alg).0,
@@ -352,8 +394,8 @@ impl ControlState {
                             .any(|p| p.alg as i64 == *alg)
                     })
                     .collect();
-                *self.disabled_cred_algs.lock().unwrap() = filtered;
-                self.mark_algorithms_pending();
+                let (_, ps) = self.current_requested_algorithms();
+                *self.pending_algorithms.lock().unwrap() = Some((filtered, ps));
                 self.record_event("Updated enabled credential algorithms");
                 Ok(())
             }
@@ -364,8 +406,8 @@ impl ControlState {
                         opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(alg)
                     })
                     .collect();
-                *self.disabled_ps_algs.lock().unwrap() = filtered;
-                self.mark_algorithms_pending();
+                let (cred, _) = self.current_requested_algorithms();
+                *self.pending_algorithms.lock().unwrap() = Some((cred, filtered));
                 self.record_event("Updated enabled previewSign algorithms");
                 Ok(())
             }
@@ -393,8 +435,8 @@ impl ControlState {
                     _ => return Err(format!("Unknown credential preset '{preset}'")),
                 };
                 let disabled: Vec<i64> = all.into_iter().filter(|&a| !keep(a)).collect();
-                *self.disabled_cred_algs.lock().unwrap() = disabled;
-                self.mark_algorithms_pending();
+                let (_, ps) = self.current_requested_algorithms();
+                *self.pending_algorithms.lock().unwrap() = Some((disabled, ps));
                 self.record_event(&format!("Applied credential algorithm preset: {preset}"));
                 Ok(())
             }
@@ -409,8 +451,8 @@ impl ControlState {
                     _ => return Err(format!("Unknown previewSign preset '{preset}'")),
                 };
                 let disabled: Vec<i64> = all.iter().copied().filter(|&a| !keep(a)).collect();
-                *self.disabled_ps_algs.lock().unwrap() = disabled;
-                self.mark_algorithms_pending();
+                let (cred, _) = self.current_requested_algorithms();
+                *self.pending_algorithms.lock().unwrap() = Some((cred, disabled));
                 self.record_event(&format!("Applied previewSign algorithm preset: {preset}"));
                 Ok(())
             }
@@ -421,8 +463,11 @@ impl ControlState {
     }
 
     pub fn algorithms_json(&self) -> String {
-        let disabled_cred = self.disabled_cred_algs();
-        let disabled_ps = self.disabled_ps_algs();
+        let state = self.committed_state();
+        Self::algorithms_json_from(&state.disabled_cred_algs, &state.disabled_ps_algs)
+    }
+
+    fn algorithms_json_from(disabled_cred: &[i64], disabled_ps: &[i64]) -> String {
 
         let cred_items: Vec<String> = opensk::ctap::SUPPORTED_CRED_PARAMS
             .iter()
@@ -549,11 +594,25 @@ impl ControlState {
     }
 
     pub fn update_snapshot(&self, snap: AuthenticatorSnapshot) {
-        *self.snapshot.lock().unwrap() = snap;
+        self.committed.lock().unwrap().snapshot = snap;
     }
 
     pub fn update_get_info(&self, info: AuthenticatorGetInfoResponse) {
-        *self.latest_get_info.lock().unwrap() = Some(info);
+        self.committed.lock().unwrap().get_info = Some(info);
+    }
+
+    /// Atomically commits both the authenticator snapshot and its corresponding `GetInfo`
+    /// response into the single shared `CommittedAuthenticatorState`.
+    pub fn commit_state_snapshot(
+        &self,
+        snap: AuthenticatorSnapshot,
+        get_info: Option<AuthenticatorGetInfoResponse>,
+    ) {
+        let mut guard = self.committed.lock().unwrap();
+        guard.snapshot = snap;
+        if let Some(info) = get_info {
+            guard.get_info = Some(info);
+        }
     }
 
     pub fn set_get_info_provider<F>(&self, provider: F)
@@ -790,13 +849,29 @@ impl ControlState {
 
     /// Returns the currently applied (provisioned & persisted) packed attestation configuration.
     pub fn packed_attestation(&self) -> PackedAttestationConfig {
-        *self.applied_packed_attestation.lock().unwrap()
+        self.committed.lock().unwrap().packed_attestation
     }
 
     /// Records the applied packed attestation configuration (used at startup and only after
     /// provisioning + sidecar persistence both succeed).
     pub fn set_applied_packed_attestation(&self, cfg: PackedAttestationConfig) {
-        *self.applied_packed_attestation.lock().unwrap() = cfg;
+        self.committed.lock().unwrap().packed_attestation = cfg;
+    }
+
+    /// Atomically commits newly provisioned & persisted packed attestation together with
+    /// the updated authenticator snapshot and `GetInfo` response.
+    pub fn commit_packed_attestation(
+        &self,
+        cfg: PackedAttestationConfig,
+        snap: AuthenticatorSnapshot,
+        get_info: Option<AuthenticatorGetInfoResponse>,
+    ) {
+        let mut guard = self.committed.lock().unwrap();
+        guard.packed_attestation = cfg;
+        guard.snapshot = snap;
+        if let Some(info) = get_info {
+            guard.get_info = Some(info);
+        }
     }
 
     /// Records a requested packed attestation change without modifying the applied/published
@@ -837,7 +912,10 @@ impl ControlState {
     }
 
     pub fn packed_attestation_json(&self) -> String {
-        let cfg = self.packed_attestation();
+        Self::packed_attestation_json_from(self.packed_attestation())
+    }
+
+    fn packed_attestation_json_from(cfg: PackedAttestationConfig) -> String {
         format!(
             "{{\"batch_key\":\"{}\",\"batch_key_label\":\"{}\",\"batch_key_cose_alg\":{},\"cert_sig\":\"{}\",\"cert_sig_label\":\"{}\"}}",
             cfg.batch_key.as_str(),
@@ -855,15 +933,15 @@ impl ControlState {
             .unwrap()
             .as_ref()
             .and_then(|f| f());
-        let info = if let Some(fresh) = live {
-            *self.latest_get_info.lock().unwrap() = Some(fresh.clone());
-            Some(fresh)
-        } else {
-            self.latest_get_info.lock().unwrap().clone()
+        let state = {
+            let mut guard = self.committed.lock().unwrap();
+            if let Some(fresh) = live {
+                guard.get_info = Some(fresh);
+            }
+            guard.clone()
         };
-        let packed_cfg = self.packed_attestation();
-        match info {
-            Some(ref get_info) => generate_mds3_metadata_json(get_info, packed_cfg),
+        match state.get_info {
+            Some(ref get_info) => generate_mds3_metadata_json(get_info, state.packed_attestation),
             None => "{\"error\":\"authenticator GetInfo not yet initialized\"}".to_string(),
         }
     }
@@ -895,11 +973,12 @@ impl ControlState {
         let gadget_capable = detect_hardware_gadget_capable();
         let (vh_running, usbipd_running) = detect_daemons_running();
         let vhci_loopback = detect_vhci_attached();
-        let snap = self.snapshot.lock().unwrap().clone();
+        let state = self.committed_state();
+        let snap = state.snapshot;
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
-        let algs_json = self.algorithms_json();
-        let packed_att_json = self.packed_attestation_json();
+        let algs_json = Self::algorithms_json_from(&state.disabled_cred_algs, &state.disabled_ps_algs);
+        let packed_att_json = Self::packed_attestation_json_from(state.packed_attestation);
 
         format!(
             "{{\"version\":\"{}\",\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",

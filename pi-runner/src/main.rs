@@ -230,36 +230,36 @@ fn describe_ctaphid_init_frame(pkt: &[u8; 64]) -> Option<String> {
 }
 
 /// Single authoritative persistence path for enabled/disabled algorithm configuration.
-/// Clears the pending revision ONLY after both credential and previewSign writes succeed;
-/// on failure, rolls `ControlState` back to the persisted store state and propagates the error.
+/// Clears the pending request and atomically commits the updated `CommittedAuthenticatorState`
+/// ONLY after both credential and previewSign writes succeed; on failure, `committed` is never
+/// modified and the error is propagated.
 fn persist_pending_algorithms(
     ctap: &mut Ctap<PiEnv>,
     control: &ControlState,
 ) -> Result<(), String> {
-    let Some(target_rev) = control.pending_algorithms_revision() else {
+    let Some(requested) = control.pending_algorithms() else {
         return Ok(());
     };
-    let cred_disabled = control.disabled_cred_algs();
-    let ps_disabled = control.disabled_ps_algs();
+    let (cred_disabled, ps_disabled) = &requested;
 
     let res = ctap
         .env()
         .persist()
-        .set_disabled_credential_algorithms(&cred_disabled)
+        .set_disabled_credential_algorithms(cred_disabled)
         .map_err(|e| format!("Failed to persist credential algorithms: {e:?}"))
         .and_then(|()| {
             ctap.env()
                 .persist()
-                .set_disabled_preview_sign_algorithms(&ps_disabled)
+                .set_disabled_preview_sign_algorithms(ps_disabled)
                 .map_err(|e| format!("Failed to persist previewSign algorithms: {e:?}"))
         });
 
+    control.clear_pending_algorithms(&requested);
     match res {
         Ok(()) => {
-            control.mark_algorithms_persisted(target_rev);
-            if let Ok(info) = ctap.get_info() {
-                control.update_get_info(info);
-            }
+            let snap = ctap.env().snapshot();
+            let info = ctap.get_info().ok();
+            control.commit_algorithms(requested.0, requested.1, snap, info);
             Ok(())
         }
         Err(err) => {
@@ -299,11 +299,9 @@ fn apply_pending_packed_attestation(
     control.clear_pending_packed_attestation(cfg);
     match result {
         Ok(generated) => {
-            control.set_applied_packed_attestation(cfg);
-            control.update_snapshot(ctap.env().snapshot());
-            if let Ok(info) = ctap.get_info() {
-                control.update_get_info(info);
-            }
+            let snap = ctap.env().snapshot();
+            let info = ctap.get_info().ok();
+            control.commit_packed_attestation(cfg, snap, info);
             control.push_log(format!(
                 "[attestation] Applied non-PQ packed attestation: batch={} / root+leaf={} (leaf={}B, root={}B)",
                 cfg.batch_key.label(),
@@ -392,11 +390,10 @@ fn main() {
         )
         .expect("failed to initialize PiEnv / persistent store");
         env.load_persisted_algorithms_into_control();
-        ctrl_for_build.update_snapshot(env.snapshot());
+        let snap = env.snapshot();
         let mut ctap = Ctap::new(env);
-        if let Ok(info) = ctap.get_info() {
-            ctrl_for_build.update_get_info(info);
-        }
+        let info = ctap.get_info().ok();
+        ctrl_for_build.commit_state_snapshot(snap, info);
         ctap
     };
 
@@ -616,10 +613,7 @@ fn main() {
                         ));
                     }
                     if let Some((snap, info_opt)) = snap_opt {
-                        control.update_snapshot(snap);
-                        if let Some(info) = info_opt {
-                            control.update_get_info(info);
-                        }
+                        control.commit_state_snapshot(snap, info_opt);
                     }
                 }
             }

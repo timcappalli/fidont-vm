@@ -699,4 +699,32 @@ mod tests {
         assert_eq!(control.pending_packed_attestation(), None);
         assert_ne!(control.mds3_metadata_json(), before_meta);
     }
+
+    #[test]
+    fn test_committed_snapshot_isolates_pending_algorithm_changes_until_commit() {
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            50,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let before_algs_json = control.algorithms_json();
+
+        // Request disabling ES256 (-7) without committing yet.
+        control.set_algorithm_enabled("credential", -7, false).unwrap();
+        assert!(control.has_pending_algorithms());
+        assert_eq!(control.disabled_cred_algs(), Vec::<i64>::new());
+        assert_eq!(control.algorithms_json(), before_algs_json);
+
+        // Commit the pending algorithm change atomically with snapshot + GetInfo.
+        let pending = control.pending_algorithms().unwrap();
+        let mut ctap = opensk::Ctap::new(opensk::env::test::TestEnv::default());
+        let info = ctap.get_info().ok();
+        control.commit_algorithms(pending.0.clone(), pending.1.clone(), AuthenticatorSnapshot::default(), info);
+        control.clear_pending_algorithms(&pending);
+
+        assert!(!control.has_pending_algorithms());
+        assert_eq!(control.disabled_cred_algs(), vec![-7]);
+        assert_ne!(control.algorithms_json(), before_algs_json);
+    }
 }

@@ -137,6 +137,31 @@ cp "${SCRIPT_DIR}/install-pi5.sh" "${BUNDLE_DIR}/install-pi5.sh"
 chmod +x "${BUNDLE_DIR}/install-pi5.sh" "${BUNDLE_DIR}/pi-runner/install-pi5.sh" "${BUNDLE_DIR}/pi-runner/scripts/fidont-usb-gadget.sh"
 cp "${REPO_ROOT}/README.md" "${BUNDLE_DIR}/README.md"
 
+# Embed machine-readable build provenance so release packaging can verify exact source/lockfile match
+"${PYTHON_BIN}" - "${REPO_ROOT}" "${SCRIPT_DIR}" "${BUNDLE_DIR}/BUILD_PROVENANCE.json" "aarch64" <<'PY'
+import datetime, hashlib, json, pathlib, subprocess, sys, tomllib
+repo_root = pathlib.Path(sys.argv[1])
+pi_runner = pathlib.Path(sys.argv[2])
+out_path = pathlib.Path(sys.argv[3])
+target_arch = sys.argv[4]
+cargo_toml = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
+tc_path = pi_runner / "rust-toolchain.toml"
+tc_toml = tomllib.loads(tc_path.read_text(encoding="utf-8")) if tc_path.is_file() else {}
+lock_sha = hashlib.sha256((pi_runner / "Cargo.lock").read_bytes()).hexdigest()
+commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
+prov = {
+    "schema_version": 1,
+    "fidont_vm_version": cargo_toml.get("package", {}).get("version", ""),
+    "fidont_vm_commit": commit,
+    "opensk_commit": cargo_toml.get("dependencies", {}).get("opensk", {}).get("rev", ""),
+    "rust_toolchain": tc_toml.get("toolchain", {}).get("channel", ""),
+    "cargo_lock_sha256": lock_sha,
+    "target_arch": target_arch,
+    "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+out_path.write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+PY
+
 mkdir -p "$(dirname "$OUT_FILE")"
 COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$OUT_FILE" fidont-pi-bundle
 ls -lh "$OUT_FILE"
@@ -156,6 +181,7 @@ if [[ -d "${SCRIPT_DIR}/bin" ]]; then
   done
 fi
 cp "${REPO_ROOT}/README.md" "${TOOLS_DIR}/README.md"
+cp "${BUNDLE_DIR}/BUILD_PROVENANCE.json" "${TOOLS_DIR}/BUILD_PROVENANCE.json"
 
 mkdir -p "$(dirname "$TOOLS_OUT_FILE")"
 COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$TOOLS_OUT_FILE" fidont-tools
