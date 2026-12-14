@@ -102,10 +102,15 @@ fi
 
 # 3. Install gadget script, config, and persistent state directory
 install -m 0755 "${RUNNER_DIR}/scripts/fidont-usb-gadget.sh" /usr/local/bin/fidont-usb-gadget.sh
-mkdir -p /var/lib/fidont
-chmod 0755 /var/lib/fidont
+install -d -m 0700 /var/lib/fidont
+for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
+  if [[ -f "$secret_file" ]]; then
+    chmod 0600 "$secret_file"
+  fi
+done
 
-cat > /etc/default/fidont-pi <<EOF
+DEFAULT_CFG_TMP="$(mktemp)"
+cat > "$DEFAULT_CFG_TMP" <<EOF
 # FIDOn't Raspberry Pi Configuration
 # Switch modes anytime by editing FIDONT_USB_MODE (gadget | virtualhere) and running:
 #   sudo systemctl restart fidont-usb-gadget fidont-pi
@@ -123,6 +128,20 @@ FIDONT_USB_SERIAL="FIDONT-${HOST_SHORT^^}-0001"
 FIDONT_USB_PRODUCT="Wasefire FIDOnt (${HOST_SHORT})"
 FIDONT_EXTRA_ARGS=""
 EOF
+
+if [[ -f /etc/default/fidont-pi ]]; then
+  echo "==> Preserving existing /etc/default/fidont-pi (saving reference template to /etc/default/fidont-pi.new)"
+  install -m 0644 "$DEFAULT_CFG_TMP" /etc/default/fidont-pi.new
+  while IFS='=' read -r key val; do
+    [[ "$key" =~ ^FIDONT_[A-Z0-9_]+$ ]] || continue
+    if ! grep -q "^${key}=" /etc/default/fidont-pi; then
+      echo "${key}=${val}" >> /etc/default/fidont-pi
+    fi
+  done < "$DEFAULT_CFG_TMP"
+else
+  install -m 0644 "$DEFAULT_CFG_TMP" /etc/default/fidont-pi
+fi
+rm -f "$DEFAULT_CFG_TMP"
 
 # 4. Configure USB peripheral mode overlay under [all] in /boot/firmware/config.txt (only on gadget-capable Pis)
 BOOT_CFG="/boot/firmware/config.txt"
