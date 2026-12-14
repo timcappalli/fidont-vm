@@ -5,7 +5,9 @@ use fidont_pi::attestation::{
 };
 use fidont_pi::ccid::fido_applet::CtapSmartCardDispatcher;
 use fidont_pi::ccid::usb_ffs::spawn_ccid_ffs_worker;
-use fidont_pi::control::{CcidSecurityPolicy, ControlState, UpDecision, UpMode};
+use fidont_pi::control::{
+    CcidSecurityPolicy, ControlState, UpDecision, UpMode, build_info_json,
+};
 use fidont_pi::env::PiEnv;
 use fidont_pi::gpio::{self, GpioConfig};
 use fidont_pi::hid::{LinuxHidGadget, SharedHid};
@@ -69,6 +71,10 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
+                std::process::exit(0);
+            }
+            "--build-info" | "--version" | "-V" => {
+                println!("{}", build_info_json());
                 std::process::exit(0);
             }
             "--hid-device" => args.hid_device = PathBuf::from(next_val(&mut it, "--hid-device")),
@@ -182,7 +188,8 @@ fn print_usage() {
            --gpio-active-high        Treat GPIO button as active-high (default: active-low to GND with pull-up)\n\
            --gadget-script <PATH>    Path to fidont-usb-gadget.sh (default: /usr/local/bin/fidont-usb-gadget.sh)\n\
            --touchly-dir <DIR|none>  Path to Touchly physical authenticator scripts (default: auto-detect ~/touchly)\n\
-           --debug                   Enable verbose OpenSK CTAP debug logging at startup"
+           --debug                   Enable verbose OpenSK CTAP debug logging at startup\n\
+           --build-info, --version   Print compiled build identity JSON (version, commits, toolchain, target) and exit"
     );
 }
 

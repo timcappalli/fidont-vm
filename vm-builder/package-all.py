@@ -248,6 +248,46 @@ def infer_target_arch(filename: str) -> str:
     return "multi"
 
 
+def extract_binary_build_identity(bin_bytes: bytes) -> dict | None:
+    prefix = b"FIDONT_BUILD_IDENTITY={"
+    idx = bin_bytes.find(prefix)
+    if idx < 0:
+        return None
+    start = idx + len(b"FIDONT_BUILD_IDENTITY=")
+    end = bin_bytes.find(b"\x00", start)
+    raw = bin_bytes[start:end if end > 0 else start + 512]
+    return json.loads(raw.decode("utf-8"))
+
+
+def verify_binary_build_identity(
+    label: str,
+    bin_bytes: bytes,
+    expected_version: str,
+    expected_commit: str,
+    expected_opensk_rev: str,
+    expected_toolchain: str,
+    expected_target: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    ident = extract_binary_build_identity(bin_bytes)
+    if ident is None:
+        errors.append(f"{label} missing compiled FIDONT_BUILD_IDENTITY marker")
+        return errors
+    binfo = ident.get("build", {})
+    checks = [
+        ("version", ident.get("version", ""), expected_version),
+        ("build.fidont_commit", binfo.get("fidont_commit", ""), expected_commit),
+        ("build.opensk_commit", binfo.get("opensk_commit", ""), expected_opensk_rev),
+        ("build.rust_toolchain", binfo.get("rust_toolchain", ""), expected_toolchain),
+    ]
+    if expected_target:
+        checks.append(("build.target", binfo.get("target", ""), expected_target))
+    for field, act, exp in checks:
+        if exp and act != exp:
+            errors.append(f"{label} compiled {field}={act!r} != expected {exp!r}")
+    return errors
+
+
 def verify_tarball_provenance(
     tar_path: Path,
     expected_version: str,
@@ -308,11 +348,17 @@ def verify_tarball_provenance(
         bin_key = next((k for k in members if k.endswith("/bin/fidont-pi")), None)
         if bin_key is not None:
             bin_bytes = tf.extractfile(members[bin_key]).read()
-            expected_marker = f'"version":"{expected_version}"'.encode("utf-8")
-            if expected_marker not in bin_bytes:
-                mismatches.append(
-                    f"embedded bin/fidont-pi does not contain expected version marker {expected_marker!r}"
+            mismatches.extend(
+                verify_binary_build_identity(
+                    "embedded bin/fidont-pi",
+                    bin_bytes,
+                    expected_version=expected_version,
+                    expected_commit=expected_commit,
+                    expected_opensk_rev=expected_opensk_rev,
+                    expected_toolchain=expected_toolchain,
+                    expected_target="aarch64-unknown-linux-gnu",
                 )
+            )
             rec_sha = embedded_prov.get("fidont_pi_arm64_sha256", "")
             if rec_sha:
                 act_sha = hashlib.sha256(bin_bytes).hexdigest()
@@ -513,6 +559,19 @@ def write_release_manifest(
                 expected_lock_sha256=cargo_lock_sha256,
                 allow_missing_provenance=allow_missing_provenance,
             )
+        if f.name in ("fidont-pi-arm64", "fidont-pi-amd64"):
+            exp_target = "aarch64-unknown-linux-gnu" if f.name.endswith("arm64") else "x86_64-unknown-linux-gnu"
+            bin_errs = verify_binary_build_identity(
+                f.name,
+                f.read_bytes(),
+                expected_version=release_version,
+                expected_commit=fidont_commit,
+                expected_opensk_rev=opensk_rev,
+                expected_toolchain=rust_toolchain,
+                expected_target=exp_target,
+            )
+            if bin_errs:
+                raise RuntimeError(f"Compiled binary identity mismatch: {'; '.join(bin_errs)}")
         if f.name in builder_artifacts:
             rec = builder_artifacts[f.name]
             if rec.get("size_bytes") != actual_size or rec.get("sha256") != actual_sha:

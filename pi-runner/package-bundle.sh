@@ -176,10 +176,25 @@ for fname in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64", "fidont-p
         actual_sz = fp.stat().st_size
         if rec.get("sha256") != actual_sha or rec.get("size_bytes") != actual_sz:
             raise SystemExit(f"ERROR: Prebuilt binary hash/size mismatch for {fname}")
-# Verify compiled fidont-pi-arm64 embeds the exact expected version string
-needle = f'"version":"{expected["fidont_vm_version"]}"'.encode("utf-8")
-if needle not in (prebuilt / "fidont-pi-arm64").read_bytes():
-    raise SystemExit(f"ERROR: {prebuilt / 'fidont-pi-arm64'} does not contain expected version marker {needle!r}")
+# Verify compiled fidont-pi-arm64 embeds the exact compiled build identity
+bin_bytes = (prebuilt / "fidont-pi-arm64").read_bytes()
+prefix = b"FIDONT_BUILD_IDENTITY={"
+idx = bin_bytes.find(prefix)
+if idx < 0:
+    raise SystemExit(f"ERROR: {prebuilt / 'fidont-pi-arm64'} missing compiled FIDONT_BUILD_IDENTITY marker")
+start = idx + len(b"FIDONT_BUILD_IDENTITY=")
+end = bin_bytes.find(b"\x00", start)
+ident = json.loads(bin_bytes[start:end if end > 0 else start + 512].decode("utf-8"))
+binfo = ident.get("build", {})
+for label, act, exp in (
+    ("version", ident.get("version", ""), expected["fidont_vm_version"]),
+    ("build.fidont_commit", binfo.get("fidont_commit", ""), expected["fidont_vm_commit"]),
+    ("build.opensk_commit", binfo.get("opensk_commit", ""), expected["opensk_commit"]),
+    ("build.rust_toolchain", binfo.get("rust_toolchain", ""), expected["rust_toolchain"]),
+    ("build.target", binfo.get("target", ""), "aarch64-unknown-linux-gnu"),
+):
+    if exp and act != exp:
+        raise SystemExit(f"ERROR: {prebuilt / 'fidont-pi-arm64'} compiled identity mismatch on {label}: {act!r} != {exp!r}")
 PY
   install -m 0755 "${PREBUILT_DIR}/fidont-pi-arm64" "${BUNDLE_DIR}/bin/fidont-pi"
   install -m 0755 "${PREBUILT_DIR}/fidont-provision-store-linux-arm64" "${BUNDLE_DIR}/bin/fidont-provision-store-linux-arm64"

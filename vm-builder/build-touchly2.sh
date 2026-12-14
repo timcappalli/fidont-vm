@@ -75,7 +75,15 @@ if prov_path.is_file():
 PY
 
 EXPECTED_VERSION=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')
-echo "==> Building fidont-pi v${EXPECTED_VERSION}..."
+EXPECTED_OPENSK_COMMIT=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text()).get("dependencies", {}).get("opensk", {}).get("rev", ""))')
+EXPECTED_RUST_TOOLCHAIN=$(python3 -c 'import tomllib, pathlib; p = pathlib.Path("rust-toolchain.toml"); print(tomllib.loads(p.read_text()).get("toolchain", {}).get("channel", "") if p.is_file() else "")')
+EXPECTED_FIDONT_COMMIT=$(python3 - "$run/source/fidont-pi-bundle/BUILD_PROVENANCE.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+print(json.loads(p.read_text(encoding="utf-8")).get("fidont_vm_commit", "") if p.is_file() else "")
+PY
+)
+echo "==> Building fidont-pi v${EXPECTED_VERSION} (fidont=${EXPECTED_FIDONT_COMMIT:0:12}, opensk=${EXPECTED_OPENSK_COMMIT:0:12})..."
 
 build_target() {
   local arch=$1 target=$2 stripper=$3
@@ -87,6 +95,45 @@ build_target arm64 aarch64-unknown-linux-gnu strip
 if ! $native_only; then
   build_target amd64 x86_64-unknown-linux-gnu x86_64-linux-gnu-strip
 fi
+
+# Verify compiled build identity in every built fidont-pi binary before deploying or packaging
+python3 - "$out" "$EXPECTED_VERSION" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN" <<'PY'
+import json, pathlib, subprocess, sys
+out_dir, exp_ver, exp_fc, exp_oc, exp_tc = sys.argv[1:6]
+out_path = pathlib.Path(out_dir)
+
+def verify_identity(label: str, info: dict, exp_target: str):
+    assert info.get("version") == exp_ver, f"{label}: version {info.get('version')!r} != {exp_ver!r}"
+    b = info.get("build", {})
+    if exp_fc:
+        assert b.get("fidont_commit") == exp_fc, f"{label}: fidont_commit {b.get('fidont_commit')!r} != {exp_fc!r}"
+    if exp_oc:
+        assert b.get("opensk_commit") == exp_oc, f"{label}: opensk_commit {b.get('opensk_commit')!r} != {exp_oc!r}"
+    if exp_tc:
+        assert b.get("rust_toolchain") == exp_tc, f"{label}: rust_toolchain {b.get('rust_toolchain')!r} != {exp_tc!r}"
+    assert b.get("target") == exp_target, f"{label}: target {b.get('target')!r} != {exp_target!r}"
+
+def extract_marker(path: pathlib.Path) -> dict:
+    data = path.read_bytes()
+    prefix = b"FIDONT_BUILD_IDENTITY={"
+    idx = data.find(prefix)
+    if idx < 0:
+        raise SystemExit(f"ERROR: {path.name} missing compiled FIDONT_BUILD_IDENTITY marker")
+    start = idx + len(b"FIDONT_BUILD_IDENTITY=")
+    end = data.find(b"\x00", start)
+    raw = data[start:end if end > 0 else start + 512]
+    return json.loads(raw.decode("utf-8"))
+
+arm64_bin = out_path / "fidont-pi-arm64"
+cli_out = subprocess.run([str(arm64_bin), "--build-info"], capture_output=True, text=True, check=True).stdout.strip()
+verify_identity("fidont-pi-arm64 (--build-info)", json.loads(cli_out), "aarch64-unknown-linux-gnu")
+verify_identity("fidont-pi-arm64 (marker)", extract_marker(arm64_bin), "aarch64-unknown-linux-gnu")
+
+amd64_bin = out_path / "fidont-pi-amd64"
+if amd64_bin.is_file():
+    verify_identity("fidont-pi-amd64 (marker)", extract_marker(amd64_bin), "x86_64-unknown-linux-gnu")
+print("==> Verified compiled build identity for built fidont-pi binaries.")
+PY
 
 GADGET_SH="$PWD/scripts/fidont-usb-gadget.sh"
 
@@ -120,14 +167,24 @@ PY
 verify_service_health() {
   local expected_ver="$1"
   local base_url="$2"
+  local expected_fc="${3:-}"
+  local expected_oc="${4:-}"
+  local expected_tc="${5:-}"
   for _ in $(seq 1 15); do
-    if systemctl is-active --quiet fidont-pi && python3 - "$expected_ver" "$base_url" <<'PY'
+    if systemctl is-active --quiet fidont-pi && python3 - "$expected_ver" "$base_url" "$expected_fc" "$expected_oc" "$expected_tc" <<'PY'
 import json, sys, urllib.request
-expected_ver, base_url = sys.argv[1], sys.argv[2]
+expected_ver, base_url, expected_fc, expected_oc, expected_tc = sys.argv[1:6]
 with urllib.request.urlopen(f"{base_url}/api/status", timeout=2) as r:
     st = json.loads(r.read().decode("utf-8"))
 if expected_ver:
     assert st.get("version") == expected_ver, f"version mismatch: {st.get('version')} != {expected_ver}"
+b = st.get("build", {})
+if expected_fc:
+    assert b.get("fidont_commit") == expected_fc, f"fidont_commit mismatch: {b.get('fidont_commit')} != {expected_fc}"
+if expected_oc:
+    assert b.get("opensk_commit") == expected_oc, f"opensk_commit mismatch: {b.get('opensk_commit')} != {expected_oc}"
+if expected_tc:
+    assert b.get("rust_toolchain") == expected_tc, f"rust_toolchain mismatch: {b.get('rust_toolchain')} != {expected_tc}"
 profile = st.get("usb_profile", "composite")
 if profile in ("composite", "hid"):
     assert st.get("hid_connected") is True, "HID not connected"
@@ -171,7 +228,10 @@ if $deploy; then
 
   HTTP_BASE="$(resolve_http_base)"
   BACKUP_DIR="/var/backups/fidont-deploy/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  PREV_VERSION=$(curl -fsS --max-time 2 "${HTTP_BASE}/api/status" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true)
+  PREV_STATUS=$(curl -fsS --max-time 2 "${HTTP_BASE}/api/status" 2>/dev/null || true)
+  PREV_VERSION=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("version",""))' 2>/dev/null || true)
+  PREV_FIDONT_COMMIT=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("build",{}).get("fidont_commit",""))' 2>/dev/null || true)
+  PREV_OPENSK_COMMIT=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("build",{}).get("opensk_commit",""))' 2>/dev/null || true)
 
   echo "==> Creating versioned backup in ${BACKUP_DIR} (previous version: ${PREV_VERSION:-unknown})..."
   sudo install -d -m 0700 "$BACKUP_DIR"
@@ -216,7 +276,7 @@ if $deploy; then
       echo "CRITICAL: Rollback restart of fidont-pi FAILED!" >&2
       exit 1
     fi
-    if verify_service_health "$PREV_VERSION" "$HTTP_BASE"; then
+    if verify_service_health "$PREV_VERSION" "$HTTP_BASE" "$PREV_FIDONT_COMMIT" "$PREV_OPENSK_COMMIT"; then
       echo "ROLLBACK VERIFIED: restored previous fidont-pi (${PREV_VERSION:-unknown}) and verified original SHA-256 digests." >&2
     else
       echo "CRITICAL: Rollback binaries verified, but service health check FAILED!" >&2
@@ -237,7 +297,7 @@ if $deploy; then
     done
     sudo systemctl restart fidont-pi || return 1
     echo "==> Running post-deploy health & metadata consistency checks against ${HTTP_BASE}..."
-    verify_service_health "$EXPECTED_VERSION" "$HTTP_BASE" || return 1
+    verify_service_health "$EXPECTED_VERSION" "$HTTP_BASE" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN" || return 1
     return 0
   }
 

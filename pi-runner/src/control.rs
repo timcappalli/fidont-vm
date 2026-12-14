@@ -980,9 +980,12 @@ impl ControlState {
         let algs_json = Self::algorithms_json_from(&state.disabled_cred_algs, &state.disabled_ps_algs);
         let packed_att_json = Self::packed_attestation_json_from(state.packed_attestation);
 
+        let build_json = build_info_object_json();
+
         format!(
-            "{{\"version\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
-            env!("CARGO_PKG_VERSION"),
+            "{{\"version\":\"{}\",\"build\":{},\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            BUILD_VERSION,
+            build_json,
             opensk::api::crypto::fndsa::FLOAT_PROFILE,
             opensk::api::crypto::fndsa::SELF_CHECK,
             json_escape(&hostname),
@@ -1025,6 +1028,47 @@ impl ControlState {
             snap.signature_counter
         )
     }
+}
+
+pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD_FIDONT_COMMIT: &str = env!("FIDONT_BUILD_COMMIT");
+pub const BUILD_OPENSK_COMMIT: &str = env!("FIDONT_BUILD_OPENSK_COMMIT");
+pub const BUILD_RUST_TOOLCHAIN: &str = env!("FIDONT_BUILD_RUST_TOOLCHAIN");
+pub const BUILD_TARGET: &str = env!("FIDONT_BUILD_TARGET");
+
+/// Contiguous compile-time build identity marker retained in `.rodata` (used by `build_info_json`)
+/// so cross-platform packaging tools can verify compiled binaries without executing them.
+pub const BUILD_IDENTITY_MARKER: &str = concat!(
+    "FIDONT_BUILD_IDENTITY={\"version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "\",\"build\":{\"fidont_commit\":\"",
+    env!("FIDONT_BUILD_COMMIT"),
+    "\",\"opensk_commit\":\"",
+    env!("FIDONT_BUILD_OPENSK_COMMIT"),
+    "\",\"rust_toolchain\":\"",
+    env!("FIDONT_BUILD_RUST_TOOLCHAIN"),
+    "\",\"target\":\"",
+    env!("FIDONT_BUILD_TARGET"),
+    "\"}}\0"
+);
+
+/// JSON object for the `build` field embedded in `/api/status` and `--build-info`.
+pub fn build_info_object_json() -> String {
+    format!(
+        "{{\"fidont_commit\":\"{}\",\"opensk_commit\":\"{}\",\"rust_toolchain\":\"{}\",\"target\":\"{}\"}}",
+        json_escape(BUILD_FIDONT_COMMIT),
+        json_escape(BUILD_OPENSK_COMMIT),
+        json_escape(BUILD_RUST_TOOLCHAIN),
+        json_escape(BUILD_TARGET),
+    )
+}
+
+/// Top-level JSON payload emitted by `fidont-pi --build-info`.
+pub fn build_info_json() -> String {
+    const PREFIX_LEN: usize = "FIDONT_BUILD_IDENTITY=".len();
+    BUILD_IDENTITY_MARKER[PREFIX_LEN..]
+        .trim_end_matches('\0')
+        .to_string()
 }
 
 /// Returns `(display_name, tier, family, group)` for a CTAP2 credential COSE algorithm.
@@ -2117,7 +2161,13 @@ async function pollStatus() {
 
     const ver = s.version ? `v${s.version}` : '';
     document.getElementById('hdrTitle').textContent = `FIDOn't Authenticator${ver ? ' ' + ver : ''} — ${s.hostname || 'VM'}`;
-    document.getElementById('verBadge').textContent = ver || 'v-';
+    const verEl = document.getElementById('verBadge');
+    verEl.textContent = ver || 'v-';
+    if (s.build) {
+      const fc = (s.build.fidont_commit || 'unknown').slice(0, 12);
+      const oc = (s.build.opensk_commit || 'unknown').slice(0, 12);
+      verEl.title = `fidont: ${fc} | OpenSK: ${oc} | rust: ${s.build.rust_toolchain || '?'} | ${s.build.target || '?'}`;
+    }
     document.getElementById('ipBadge').textContent = isPortFwd
       ? `Host: ${clientHost} (NAT ${s.ip_addr || '10.0.2.15'})`
       : `Host: ${clientHost}`;
@@ -2550,3 +2600,44 @@ setInterval(pollLogs, 400);
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod build_info_tests {
+    use super::*;
+
+    #[test]
+    fn test_build_info_json_and_status_embed_compiled_identity() {
+        assert_eq!(BUILD_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(BUILD_VERSION, "0.2.12");
+        assert!(!BUILD_FIDONT_COMMIT.is_empty() && BUILD_FIDONT_COMMIT != "unknown");
+        assert!(
+            BUILD_OPENSK_COMMIT.len() == 40
+                && BUILD_OPENSK_COMMIT.chars().all(|c| c.is_ascii_hexdigit()),
+            "unexpected opensk_commit: {BUILD_OPENSK_COMMIT}"
+        );
+        assert!(!BUILD_RUST_TOOLCHAIN.is_empty() && BUILD_RUST_TOOLCHAIN != "unknown");
+        assert!(!BUILD_TARGET.is_empty() && BUILD_TARGET != "unknown");
+
+        let info = build_info_json();
+        let expected_info = format!(
+            "{{\"version\":\"{}\",\"build\":{}}}",
+            BUILD_VERSION,
+            build_info_object_json()
+        );
+        assert_eq!(info, expected_info);
+        assert!(BUILD_IDENTITY_MARKER.starts_with("FIDONT_BUILD_IDENTITY="));
+        assert!(BUILD_IDENTITY_MARKER.ends_with('\0'));
+
+        let state = ControlState::new(
+            UpMode::Interactive,
+            50,
+            false,
+            PathBuf::from("/usr/local/bin/fidont-usb-gadget.sh"),
+        );
+        let status = state.status_json();
+        assert!(
+            status.contains(&format!("\"version\":\"{BUILD_VERSION}\",\"build\":{}", build_info_object_json())),
+            "status_json missing compiled build info: {status}"
+        );
+    }
+}
