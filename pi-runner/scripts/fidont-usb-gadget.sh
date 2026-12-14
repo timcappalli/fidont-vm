@@ -258,7 +258,7 @@ teardown_gadget() {
   fi
 
   if grep -qs " ${FFS_DIR} functionfs " /proc/mounts; then
-    umount -l "$FFS_DIR" 2>/dev/null || true
+    umount "$FFS_DIR" 2>/dev/null || umount -l "$FFS_DIR" 2>/dev/null || true
   fi
 
   if [[ ! -d "$GADGET_DIR" ]]; then

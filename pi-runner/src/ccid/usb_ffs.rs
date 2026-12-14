@@ -229,19 +229,28 @@ where
         let mut engine = CcidEngine::default();
         let mut rx_buf = vec![0u8; MAX_CCID_MESSAGE_LEN];
         let mut accum: Vec<u8> = Vec::new();
+        let mut last_init_err: Option<String> = None;
 
         loop {
             if control.shutdown.load(Ordering::Relaxed) {
                 break;
             }
+            if control.ccid_release_requested.load(Ordering::SeqCst) {
+                control.ccid_connected.store(false, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             if !ffs_dir.join("ep0").exists() {
                 control.ccid_connected.store(false, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(400));
+                last_init_err = None;
+                thread::sleep(Duration::from_millis(250));
                 continue;
             }
 
             let mut eps = match FfsEndpoints::open_and_init(&ffs_dir, &gadget_script, &control) {
                 Ok(e) => {
+                    last_init_err = None;
+                    control.ccid_fds_open.store(true, Ordering::SeqCst);
                     control.ccid_connected.store(true, Ordering::Relaxed);
                     control.push_log(format!(
                         "[ccid] FunctionFS CCID interface active at {}",
@@ -251,9 +260,17 @@ where
                     let _ = e.ep_int.try_clone().and_then(|mut f| f.write_all(&RDR_TO_PC_NOTIFY_SLOT_CHANGE));
                     e
                 }
-                Err(_) => {
+                Err(err) => {
                     control.ccid_connected.store(false, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(500));
+                    let msg = format!("{err}");
+                    if last_init_err.as_deref() != Some(msg.as_str()) {
+                        control.push_log(format!(
+                            "[ccid] FunctionFS init failed at {}: {msg}",
+                            ffs_dir.display()
+                        ));
+                        last_init_err = Some(msg);
+                    }
+                    thread::sleep(Duration::from_millis(400));
                     continue;
                 }
             };
@@ -262,7 +279,14 @@ where
 
             loop {
                 if control.shutdown.load(Ordering::Relaxed) {
+                    drop(eps);
+                    control.ccid_fds_open.store(false, Ordering::SeqCst);
                     return;
+                }
+                if control.ccid_release_requested.load(Ordering::SeqCst)
+                    || !ffs_dir.join("ep1").exists()
+                {
+                    break;
                 }
                 // Drain FunctionFS ep0 events (ENABLE/DISABLE/SUSPEND) so ep0 never stalls
                 drain_ep0_events(&mut eps._ep0);
@@ -273,7 +297,7 @@ where
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
                 if rc == 0 {
                     continue;
                 }
@@ -382,9 +406,13 @@ where
                 }
             }
 
+            // Explicitly close ep0..ep3 BEFORE clearing `ccid_fds_open` so `umount` + `rmdir ffs.ccid0`
+            // in `fidont-usb-gadget.sh` succeed synchronously without EBUSY.
+            drop(eps);
             control.ccid_connected.store(false, Ordering::Relaxed);
+            control.ccid_fds_open.store(false, Ordering::SeqCst);
             card_handler.power_off();
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(100));
         }
     })
 }

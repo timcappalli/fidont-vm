@@ -128,6 +128,18 @@ impl Default for LogRing {
     }
 }
 
+struct CcidReleaseGuard<'a> {
+    control: &'a ControlState,
+}
+
+impl Drop for CcidReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.control
+            .ccid_release_requested
+            .store(false, Ordering::SeqCst);
+    }
+}
+
 type GetInfoProvider = Box<dyn Fn() -> Option<AuthenticatorGetInfoResponse> + Send + Sync>;
 
 pub struct ControlState {
@@ -142,6 +154,8 @@ pub struct ControlState {
     pub shutdown: AtomicBool,
     pub hid_connected: AtomicBool,
     pub ccid_connected: AtomicBool,
+    pub ccid_release_requested: AtomicBool,
+    pub ccid_fds_open: AtomicBool,
     pub cold_boot_requested: AtomicBool,
     pub factory_reset_requested: AtomicBool,
     pub algorithms_dirty: AtomicBool,
@@ -178,6 +192,8 @@ impl ControlState {
             shutdown: AtomicBool::new(false),
             hid_connected: AtomicBool::new(false),
             ccid_connected: AtomicBool::new(false),
+            ccid_release_requested: AtomicBool::new(false),
+            ccid_fds_open: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
             factory_reset_requested: AtomicBool::new(false),
             algorithms_dirty: AtomicBool::new(false),
@@ -610,12 +626,24 @@ impl ControlState {
         }
     }
 
+    /// Asks `spawn_ccid_ffs_worker` to close `/dev/ffs-ccid/ep0..ep3` before `fidont-usb-gadget.sh`
+    /// tears down and recreates FunctionFS, returning an RAII guard that re-enables CCID on drop.
+    fn pause_ccid_for_gadget_reconfig(&self) -> CcidReleaseGuard<'_> {
+        self.ccid_release_requested.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while self.ccid_fds_open.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        CcidReleaseGuard { control: self }
+    }
+
     pub fn switch_usb_mode(&self, mode: &str) -> Result<String, String> {
         if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
             return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
         }
         self.record_event(&format!("Switching USB transport mode to '{mode}'..."));
         self.cold_boot_requested.store(true, Ordering::SeqCst);
+        let _ccid_guard = self.pause_ccid_for_gadget_reconfig();
 
         if mode != "stop" {
             if let Ok(existing) = fs::read_to_string("/etc/default/fidont-pi") {
@@ -679,6 +707,7 @@ impl ControlState {
         }
         self.record_event(&format!("Switching USB interface profile to '{profile}'..."));
         self.cold_boot_requested.store(true, Ordering::SeqCst);
+        let _ccid_guard = self.pause_ccid_for_gadget_reconfig();
 
         if let Ok(existing) = fs::read_to_string("/etc/default/fidont-pi") {
             let mut found = false;
