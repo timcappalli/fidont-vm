@@ -796,7 +796,7 @@ pub fn apply_packed_attestation_to_persist<P: Persist>(
     let existing = persist
         .get_attestation(AttestationId::Batch)
         .map_err(|e| format!("Failed to read Batch attestation: {e:?}"))?;
-    let has_existing = existing.is_some();
+    let existing_backup = existing.clone();
 
     let updated = if let Some(att) = existing {
         if let Ok(val) = cbor_read(&att.certificate)
@@ -859,14 +859,18 @@ pub fn apply_packed_attestation_to_persist<P: Persist>(
 
     // OpenSK's `Persist::set_attestation` requires clearing an existing attestation (`None`)
     // before writing a replacement (`Some`) to prevent accidental overwrites.
-    if has_existing {
+    // If writing the new attestation fails, restore the previous backup so Batch is never lost.
+    if existing_backup.is_some() {
         persist
             .set_attestation(AttestationId::Batch, None)
             .map_err(|e| format!("Failed to clear existing Batch attestation: {e:?}"))?;
     }
-    persist
-        .set_attestation(AttestationId::Batch, Some(&updated))
-        .map_err(|e| format!("Failed to write Batch attestation: {e:?}"))?;
+    if let Err(err) = persist.set_attestation(AttestationId::Batch, Some(&updated)) {
+        if let Some(prev) = existing_backup.as_ref() {
+            let _ = persist.set_attestation(AttestationId::Batch, Some(prev));
+        }
+        return Err(format!("Failed to write Batch attestation: {err:?}"));
+    }
     Ok(())
 }
 
