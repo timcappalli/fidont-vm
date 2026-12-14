@@ -280,7 +280,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "fidont-pi"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "aes",
  "cbc",
@@ -306,7 +306,7 @@ dependencies = [
 [[package]]
 name = "fn-dsa"
 version = "0.4.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "fn-dsa-comm",
  "fn-dsa-kgen",
@@ -317,16 +317,17 @@ dependencies = [
 [[package]]
 name = "fn-dsa-comm"
 version = "0.4.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "cpufeatures 0.2.17",
  "rand_core 0.6.4",
+ "zeroize",
 ]
 
 [[package]]
 name = "fn-dsa-kgen"
 version = "0.4.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "fn-dsa-comm",
  "zeroize",
@@ -335,7 +336,7 @@ dependencies = [
 [[package]]
 name = "fn-dsa-sign"
 version = "0.4.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "fn-dsa-comm",
  "zeroize",
@@ -344,7 +345,7 @@ dependencies = [
 [[package]]
 name = "fn-dsa-vrfy"
 version = "0.4.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "fn-dsa-comm",
 ]
@@ -481,7 +482,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "ml-dsa"
 version = "0.1.1"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
@@ -532,7 +533,7 @@ dependencies = [
 [[package]]
 name = "opensk"
 version = "0.1.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 dependencies = [
  "aes",
  "arrayref",
@@ -818,7 +819,7 @@ dependencies = [
 [[package]]
 name = "sk-cbor"
 version = "0.2.0"
-source = "git+https://github.com/ve7jtb/OpenSK.git?rev=136dd4688d81c70cd4fed193fecc0b35c45ef0d2#136dd4688d81c70cd4fed193fecc0b35c45ef0d2"
+source = "git+https://github.com/ve7jtb/OpenSK.git?rev=c081eb0e9cec89277986e3f7149e179d39b9582c#c081eb0e9cec89277986e3f7149e179d39b9582c"
 
 [[package]]
 name = "spki"

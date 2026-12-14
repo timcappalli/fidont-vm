@@ -983,9 +983,12 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
+            opensk::api::crypto::fndsa::BACKEND,
+            opensk::api::crypto::fndsa::KEYGEN_VERSION,
+            if opensk::api::crypto::fndsa::SELF_CHECK { "verify-before-return" } else { "unchecked" },
             opensk::api::crypto::fndsa::FLOAT_PROFILE,
             opensk::api::crypto::fndsa::SELF_CHECK,
             json_escape(&hostname),
@@ -2255,7 +2258,7 @@ async function pollStatus() {
     const psList = (s.algorithms && s.algorithms.preview_sign) || [];
     const credOn = credList.filter(x => x.enabled).length;
     const psOn = psList.filter(x => x.enabled).length;
-    document.getElementById('stFnDsa').textContent = `${s.fndsa_float_profile} · self-check ${s.fndsa_self_check ? 'on' : 'off'}`;
+    document.getElementById('stFnDsa').textContent = `${s.fndsa_backend} · keygen v${s.fndsa_keygen_version} · ${s.fndsa_validation}`;
     document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
     if (s.packed_attestation) {
       const pa = s.packed_attestation;
@@ -2608,7 +2611,7 @@ mod build_info_tests {
     #[test]
     fn test_build_info_json_and_status_embed_compiled_identity() {
         assert_eq!(BUILD_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(BUILD_VERSION, "0.2.14");
+        assert_eq!(BUILD_VERSION, "0.2.15");
         assert!(!BUILD_FIDONT_COMMIT.is_empty() && BUILD_FIDONT_COMMIT != "unknown");
         assert!(
             BUILD_OPENSK_COMMIT.len() == 40
