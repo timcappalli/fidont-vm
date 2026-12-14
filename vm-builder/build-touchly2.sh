@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eEuo pipefail
 export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # Run as the build user. Only image mounting and optional deployment use sudo.
@@ -152,9 +152,9 @@ assert enabled_status_algs == len(gi["algorithms"]), f"enabled alg count mismatc
 PY
     then
       local dir_mode store_mode
-      dir_mode=$(sudo stat -c '%a' /var/lib/fidont)
-      store_mode=$(sudo stat -c '%a' /var/lib/fidont/store.bin)
-      if [[ "$dir_mode" == "700" && "$store_mode" == "600" ]]; then
+      if dir_mode=$(sudo stat -c '%a' /var/lib/fidont 2>/dev/null) \
+        && store_mode=$(sudo stat -c '%a' /var/lib/fidont/store.bin 2>/dev/null) \
+        && [[ "$dir_mode" == "700" && "$store_mode" == "600" ]]; then
         return 0
       fi
     fi
@@ -175,52 +175,75 @@ if $deploy; then
 
   echo "==> Creating versioned backup in ${BACKUP_DIR} (previous version: ${PREV_VERSION:-unknown})..."
   sudo install -d -m 0700 "$BACKUP_DIR"
+  declare -A BACKUP_SHA=()
+  BACKED_UP_BINS=()
   for bin in fidont-pi fidont-provision-store fidont-usb-gadget.sh; do
-    if [[ -f "/usr/local/bin/${bin}" ]]; then
+    if sudo test -f "/usr/local/bin/${bin}"; then
       sudo cp -p "/usr/local/bin/${bin}" "${BACKUP_DIR}/${bin}"
+      BACKUP_SHA["$bin"]=$(sudo sha256sum "${BACKUP_DIR}/${bin}" | awk '{print $1}')
+      BACKED_UP_BINS+=("$bin")
     fi
   done
 
   rollback_deploy() {
-    local rc=$?
-    trap - ERR
+    local reason="${1:-unknown}"
     set +e
-    echo "ERROR: Deployment failed (exit=${rc}); rolling back from ${BACKUP_DIR}..." >&2
-    for bin in fidont-pi fidont-provision-store fidont-usb-gadget.sh; do
-      if [[ -f "${BACKUP_DIR}/${bin}" ]]; then
-        sudo install -m 0755 "${BACKUP_DIR}/${bin}" "/usr/local/bin/${bin}"
+    echo "ERROR: Deployment failed (${reason}); rolling back from ${BACKUP_DIR}..." >&2
+    local restore_ok=true
+    for bin in "${BACKED_UP_BINS[@]}"; do
+      if ! sudo test -f "${BACKUP_DIR}/${bin}"; then
+        echo "CRITICAL: Expected backup missing: ${BACKUP_DIR}/${bin}" >&2
+        restore_ok=false
+        continue
+      fi
+      if ! sudo install -m 0755 "${BACKUP_DIR}/${bin}" "/usr/local/bin/${bin}"; then
+        echo "CRITICAL: Failed to restore /usr/local/bin/${bin}" >&2
+        restore_ok=false
+        continue
+      fi
+      local restored_sha
+      restored_sha=$(sudo sha256sum "/usr/local/bin/${bin}" | awk '{print $1}')
+      if [[ "$restored_sha" != "${BACKUP_SHA[$bin]}" ]]; then
+        echo "CRITICAL: Restored /usr/local/bin/${bin} sha256 mismatch: ${restored_sha} != ${BACKUP_SHA[$bin]}" >&2
+        restore_ok=false
       fi
     done
+    if ! $restore_ok; then
+      echo "CRITICAL: One or more backed-up binaries failed to restore cleanly!" >&2
+      exit 1
+    fi
     if ! sudo systemctl restart fidont-pi; then
       echo "CRITICAL: Rollback restart of fidont-pi FAILED!" >&2
       exit 1
     fi
     if verify_service_health "$PREV_VERSION" "$HTTP_BASE"; then
-      echo "ROLLBACK VERIFIED: restored previous fidont-pi (${PREV_VERSION:-unknown}) cleanly." >&2
+      echo "ROLLBACK VERIFIED: restored previous fidont-pi (${PREV_VERSION:-unknown}) and verified original SHA-256 digests." >&2
     else
-      echo "CRITICAL: Rollback completed but health check FAILED!" >&2
+      echo "CRITICAL: Rollback binaries verified, but service health check FAILED!" >&2
     fi
     exit 1
   }
 
-  # Enable transactional rollback handler BEFORE replacing the first file
-  trap rollback_deploy ERR
+  # Run each deployment phase with explicit failure handling (independent of ERR trap inheritance)
+  deploy_install_and_verify() {
+    sudo install -m 0755 "$out/fidont-pi-arm64" /usr/local/bin/fidont-pi || return 1
+    sudo install -m 0755 "$out/fidont-provision-store-linux-arm64" /usr/local/bin/fidont-provision-store || return 1
+    sudo install -m 0755 "$GADGET_SH" /usr/local/bin/fidont-usb-gadget.sh || return 1
+    sudo chmod 0700 /var/lib/fidont || return 1
+    for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
+      if sudo test -f "$secret_file"; then
+        sudo chmod 0600 "$secret_file" || return 1
+      fi
+    done
+    sudo systemctl restart fidont-pi || return 1
+    echo "==> Running post-deploy health & metadata consistency checks against ${HTTP_BASE}..."
+    verify_service_health "$EXPECTED_VERSION" "$HTTP_BASE" || return 1
+    return 0
+  }
 
-  sudo install -m 0755 "$out/fidont-pi-arm64" /usr/local/bin/fidont-pi
-  sudo install -m 0755 "$out/fidont-provision-store-linux-arm64" /usr/local/bin/fidont-provision-store
-  sudo install -m 0755 "$GADGET_SH" /usr/local/bin/fidont-usb-gadget.sh
-  sudo chmod 0700 /var/lib/fidont
-  for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
-    if sudo test -f "$secret_file"; then
-      sudo chmod 0600 "$secret_file"
-    fi
-  done
-  sudo systemctl restart fidont-pi
-
-  echo "==> Running post-deploy health & metadata consistency checks against ${HTTP_BASE}..."
-  verify_service_health "$EXPECTED_VERSION" "$HTTP_BASE"
-
-  trap - ERR
+  if ! deploy_install_and_verify; then
+    rollback_deploy "install, restart, or health check failure"
+  fi
   echo "==> Deployment SUCCEEDED for v${EXPECTED_VERSION} (backup retained at ${BACKUP_DIR})"
 fi
 
