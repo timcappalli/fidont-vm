@@ -596,17 +596,28 @@ fn test_ctap23_smartcard_touch_up_required_keepalive_cancel_decline_and_ctap1() 
     assert_eq!(isw2, sw::FIDO_KEEPALIVE_UP_NEEDED);
 
     rig.control.decline_up("web-deny-test");
-    let poll2 = chan.wrap_command_apdu(
-        0x80,
-        ins::NFCCTAP_GETRESPONSE,
-        ctap_iso7816::P1_POLL,
-        0x00,
-        &[],
-    );
-    let (bd, sd) = rig.xfr_apdu(&poll2);
-    let mut rd = bd;
-    rd.extend_from_slice(&sd.to_be_bytes());
-    let (deny_plain, isw_deny) = chan.unwrap_response_apdu(&rd).unwrap();
+    let (deny_plain, isw_deny) = loop {
+        let poll2 = chan.wrap_command_apdu(
+            0x80,
+            ins::NFCCTAP_GETRESPONSE,
+            ctap_iso7816::P1_POLL,
+            0x00,
+            &[],
+        );
+        let (bd, sd) = rig.xfr_apdu(&poll2);
+        let mut rd = bd;
+        rd.extend_from_slice(&sd.to_be_bytes());
+        let (plain, inner_sw) = chan.unwrap_response_apdu(&rd).unwrap();
+        if inner_sw == sw::FIDO_KEEPALIVE_UP_NEEDED {
+            assert!(matches!(
+                plain.as_slice(),
+                [ctap_iso7816::KEEPALIVE_STATUS_PROCESSING]
+                    | [ctap_iso7816::KEEPALIVE_STATUS_UPNEEDED]
+            ));
+            continue;
+        }
+        break (plain, inner_sw);
+    };
     assert_eq!(isw_deny, sw::SUCCESS);
     assert_eq!(
         deny_plain,
