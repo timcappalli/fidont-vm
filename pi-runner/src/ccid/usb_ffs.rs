@@ -281,10 +281,12 @@ where
             };
 
             accum.clear();
+            engine.reset();
             let mut ep_enabled = false;
 
             loop {
                 if control.shutdown.load(Ordering::Relaxed) {
+                    reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                     drop(eps);
                     control.ccid_fds_open.store(false, Ordering::SeqCst);
                     return;
@@ -298,14 +300,12 @@ where
                 // on transient USB bus resets or host re-enumeration.
                 match process_ep0_events(&mut eps._ep0, &mut eps.ep_int) {
                     Ep0Transition::Enabled => {
+                        reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                         ep_enabled = true;
-                        accum.clear();
                     }
                     Ep0Transition::Disabled => {
-                        if ep_enabled {
-                            ep_enabled = false;
-                            accum.clear();
-                            card_handler.power_off();
+                        if ep_enabled || engine.is_powered() || !accum.is_empty() {
+                            reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                         }
                     }
                     Ep0Transition::None => {}
@@ -327,8 +327,7 @@ where
                         continue;
                     }
                     // Transient USB reset/disable: keep ep0 open so UDC does not disconnect!
-                    accum.clear();
-                    card_handler.power_off();
+                    reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -338,8 +337,7 @@ where
                 if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
                     // USB endpoint temporarily disabled (e.g. during host enumeration/reset).
                     // Never drop ep0 here or Linux f_fs will tear down the whole gadget.
-                    accum.clear();
-                    card_handler.power_off();
+                    reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -372,11 +370,12 @@ where
                             let seq = frame[6];
 
                             let mut link_broken = false;
+                            let mut re_enabled_during_xfer = false;
                             let reply = if msg_type == PC_TO_RDR_XFR_BLOCK && slot == 0 {
                                 // Run XfrBlock on a scoped worker so synchronous (P1=0x00) CTAP2/CTAP1
                                 // operations waiting up to 30s for a physical GPIO / Web UI touch emit
                                 // periodic CCID Time Extension (bStatus=0x80) packets, drain ep0, and
-                                // react immediately to PC_to_RDR_Abort / PC_to_RDR_IccPowerOff.
+                                // react immediately to PC_to_RDR_Abort / PC_to_RDR_IccPowerOff / USB resets.
                                 thread::scope(|s| {
                                     let (tx, rx) = mpsc::channel();
                                     let eng_ref = &mut engine;
@@ -390,7 +389,26 @@ where
                                         match rx.recv_timeout(Duration::from_millis(800)) {
                                             Ok(r) => break r,
                                             Err(RecvTimeoutError::Timeout) => {
-                                                let _ = process_ep0_events(&mut eps._ep0, &mut eps.ep_int);
+                                                match process_ep0_events(&mut eps._ep0, &mut eps.ep_int) {
+                                                    Ep0Transition::Disabled => {
+                                                        link_broken = true;
+                                                        re_enabled_during_xfer = false;
+                                                        if control.waiting_for_up.load(Ordering::Relaxed) {
+                                                            control.cancel_up("CCID USB disabled/reset");
+                                                        }
+                                                    }
+                                                    Ep0Transition::Enabled => {
+                                                        link_broken = true;
+                                                        re_enabled_during_xfer = true;
+                                                        if control.waiting_for_up.load(Ordering::Relaxed) {
+                                                            control.cancel_up("CCID USB re-enabled");
+                                                        }
+                                                    }
+                                                    Ep0Transition::None => {}
+                                                }
+                                                if link_broken {
+                                                    continue;
+                                                }
                                                 if let Ok(extra) = eps.ep_out.read(&mut rx_buf) {
                                                     if extra > 0 {
                                                         accum.extend_from_slice(&rx_buf[..extra]);
@@ -433,9 +451,12 @@ where
                             };
 
                             if link_broken || write_bulk_in(&mut eps.ep_in, &reply).is_err() {
-                                // Bulk IN failed (e.g. host reset); clear frame state but keep ep0 open.
-                                accum.clear();
-                                card_handler.power_off();
+                                // USB reset/disable or Bulk IN failure: clear all transaction & session state
+                                // while keeping ep0 (FunctionFS descriptors) open.
+                                reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
+                                if re_enabled_during_xfer {
+                                    ep_enabled = true;
+                                }
                                 break;
                             }
                         }
@@ -443,14 +464,12 @@ where
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) if matches!(e.raw_os_error(), Some(libc::ESHUTDOWN | libc::EPIPE | libc::ENODEV | libc::EINTR)) => {
                         // Endpoint disabled during USB reset/re-enumeration: keep ep0 open.
-                        accum.clear();
-                        card_handler.power_off();
+                        reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
                     Err(_) => {
-                        accum.clear();
-                        card_handler.power_off();
+                        reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
@@ -459,13 +478,28 @@ where
 
             // Explicitly close ep0..ep3 BEFORE clearing `ccid_fds_open` so `umount` + `rmdir ffs.ccid0`
             // in `fidont-usb-gadget.sh` succeed synchronously without EBUSY.
+            reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
             drop(eps);
             control.ccid_connected.store(false, Ordering::Relaxed);
             control.ccid_fds_open.store(false, Ordering::SeqCst);
-            card_handler.power_off();
             thread::sleep(Duration::from_millis(100));
         }
     })
+}
+
+/// Centralized USB disconnect / reset handler: clears partial bulk-OUT bytes,
+/// resets `CcidEngine` power + chaining state, and powers off the smart-card session
+/// while keeping FunctionFS `ep0` descriptors open.
+fn reset_usb_session<H: SmartCardCardHandler>(
+    ep_enabled: &mut bool,
+    accum: &mut Vec<u8>,
+    engine: &mut CcidEngine,
+    card_handler: &mut H,
+) {
+    *ep_enabled = false;
+    accum.clear();
+    engine.reset();
+    card_handler.power_off();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -576,5 +610,40 @@ mod tests {
         let s_len = u32::from_le_bytes(strings[4..8].try_into().unwrap()) as usize;
         assert_eq!(s_magic, FUNCTIONFS_STRINGS_MAGIC);
         assert_eq!(s_len, strings.len());
+    }
+
+    #[test]
+    fn test_reset_usb_session_clears_engine_chaining_and_powers_off_card() {
+        struct MockCard {
+            power_offs: usize,
+        }
+        impl SmartCardCardHandler for MockCard {
+            fn power_on(&mut self) {}
+            fn power_off(&mut self) {
+                self.power_offs += 1;
+            }
+            fn transceive_apdu(&mut self, _capdu: &[u8]) -> Vec<u8> {
+                vec![0x90, 0x00]
+            }
+        }
+
+        let mut engine = CcidEngine::default();
+        let mut card = MockCard { power_offs: 0 };
+        // Power on slot 0 and start a chained XfrBlock (wLevelParameter = 0x0001)
+        let pwr = [0x62, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        let _ = engine.handle_ccid_message(&pwr, &mut card);
+        assert!(engine.is_powered());
+        let mut partial_xfr = vec![0x6F, 4, 0, 0, 0, 0, 2, 0, 0x01, 0x00];
+        partial_xfr.extend_from_slice(&[0x00, 0xA4, 0x04, 0x00]);
+        let _ = engine.handle_ccid_message(&partial_xfr, &mut card);
+
+        let mut ep_enabled = true;
+        let mut accum = vec![0x6F, 0x01, 0x02];
+        reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card);
+
+        assert!(!ep_enabled);
+        assert!(accum.is_empty());
+        assert!(!engine.is_powered());
+        assert_eq!(card.power_offs, 1);
     }
 }

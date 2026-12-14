@@ -85,6 +85,16 @@ impl CcidEngine {
         self.powered
     }
 
+    /// Resets slot power, T=1 parameters, and any in-flight CCID chaining buffers
+    /// upon USB bus reset, interface disable, or disconnect.
+    pub fn reset(&mut self) {
+        self.powered = false;
+        self.t1_params = T1_PROTOCOL_PARAMS;
+        self.rx_chain.clear();
+        self.tx_chain.clear();
+        self.tx_offset = 0;
+    }
+
     fn icc_status(&self) -> u8 {
         if self.powered {
             ICC_ACTIVE
