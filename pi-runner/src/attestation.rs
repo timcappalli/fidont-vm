@@ -796,6 +796,7 @@ pub fn apply_packed_attestation_to_persist<P: Persist>(
     let existing = persist
         .get_attestation(AttestationId::Batch)
         .map_err(|e| format!("Failed to read Batch attestation: {e:?}"))?;
+    let has_existing = existing.is_some();
 
     let updated = if let Some(att) = existing {
         if let Ok(val) = cbor_read(&att.certificate)
@@ -856,6 +857,13 @@ pub fn apply_packed_attestation_to_persist<P: Persist>(
         }
     };
 
+    // OpenSK's `Persist::set_attestation` requires clearing an existing attestation (`None`)
+    // before writing a replacement (`Some`) to prevent accidental overwrites.
+    if has_existing {
+        persist
+            .set_attestation(AttestationId::Batch, None)
+            .map_err(|e| format!("Failed to clear existing Batch attestation: {e:?}"))?;
+    }
     persist
         .set_attestation(AttestationId::Batch, Some(&updated))
         .map_err(|e| format!("Failed to write Batch attestation: {e:?}"))?;
@@ -940,5 +948,74 @@ mod tests {
         assert_eq!(em_ref[428], 0x00);
         let expected_hash = Sha512::digest(msg);
         assert_eq!(&em_ref[448..512], expected_hash.as_slice());
+    }
+
+    #[test]
+    fn test_apply_packed_attestation_overwrites_existing_batch_preserving_mtc() {
+        use opensk::env::Env as _;
+        let mut env = opensk::env::test::TestEnv::default();
+        let aaguid = env.persist().aaguid().unwrap();
+
+        // Seed an initial MTC + classical Batch attestation
+        let mut init_cbor = Vec::new();
+        cbor_write(
+            Value::map(vec![
+                (Value::text_string("fmt".to_string()), Value::text_string("mtc".to_string())),
+                (Value::text_string("cKey".to_string()), Value::byte_string(vec![1, 2, 3])),
+                (Value::text_string("cX5c".to_string()), Value::byte_string(vec![4, 5, 6])),
+            ]),
+            &mut init_cbor,
+        )
+        .unwrap();
+        let init_att = Attestation {
+            wrapped_private_key: vec![0xAA; 32],
+            certificate: init_cbor,
+        };
+        env.persist()
+            .set_attestation(AttestationId::Batch, Some(&init_att))
+            .unwrap();
+
+        // Overwrite twice in a row with different (batch_key, cert_sig) combos
+        for cfg in [
+            PackedAttestationConfig {
+                batch_key: BatchKeyAlg::P384,
+                cert_sig: CertSigAlg::MlDsa65,
+            },
+            PackedAttestationConfig {
+                batch_key: BatchKeyAlg::P521,
+                cert_sig: CertSigAlg::Rsa4096,
+            },
+        ] {
+            let generated = generate_packed_attestation(cfg, &aaguid).unwrap();
+            apply_packed_attestation_to_persist(env.persist(), &generated).unwrap();
+            let stored = env
+                .persist()
+                .get_attestation(AttestationId::Batch)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.wrapped_private_key, vec![0xAA; 32]);
+            let parsed = cbor_read(&stored.certificate).unwrap().extract_map().unwrap();
+            let mut found_fmt = false;
+            let mut found_ckey = false;
+            let mut found_cx5c = false;
+            for (k, v) in parsed {
+                match k.extract_text_string().as_deref() {
+                    Some("fmt") => {
+                        assert_eq!(v.extract_text_string().as_deref(), Some("mtc"));
+                        found_fmt = true;
+                    }
+                    Some("cKey") => {
+                        assert_eq!(v.extract_byte_string().unwrap(), generated.ckey_bytes);
+                        found_ckey = true;
+                    }
+                    Some("cX5c") => {
+                        assert_eq!(v.extract_byte_string().unwrap(), generated.leaf_cert_der);
+                        found_cx5c = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(found_fmt && found_ckey && found_cx5c);
+        }
     }
 }
