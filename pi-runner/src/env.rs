@@ -286,6 +286,49 @@ impl PiEnv {
         Ok(env)
     }
 
+    fn snapshot_store_bytes(&self) -> Vec<u8> {
+        let storage = self.store.storage();
+        let total_pages = storage.num_pages();
+        let mut out = Vec::with_capacity(total_pages * PAGE_SIZE);
+        for page in 0..total_pages {
+            if let Ok(slice) = storage.read_slice(StorageIndex { page, byte: 0 }, PAGE_SIZE) {
+                out.extend_from_slice(&slice);
+            }
+        }
+        out
+    }
+
+    fn restore_store_bytes(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.len() % PAGE_SIZE != 0 {
+            return;
+        }
+        let storage = BufferStorage::new(bytes.into_boxed_slice(), buffer_options());
+        if let Ok(restored) = Store::new(storage) {
+            self.store = restored;
+        }
+    }
+
+    fn decode_alg_list(&self, key: usize) -> CtapResult<Vec<i64>> {
+        match self.store.find(key)? {
+            Some(bytes) => Ok(bytes
+                .chunks_exact(8)
+                .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Reads the currently persisted `(disabled_cred_algs, disabled_ps_algs)` directly from `store.bin`.
+    pub fn read_persisted_algorithms(&self) -> (Vec<i64>, Vec<i64>) {
+        let cred = self
+            .decode_alg_list(keys::DISABLED_CREDENTIAL_ALGORITHMS)
+            .unwrap_or_default();
+        let ps = self
+            .decode_alg_list(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS)
+            .unwrap_or_default();
+        (cred, ps)
+    }
+
     fn flush_store(&mut self) -> std::io::Result<()> {
         let Some(path) = &self.store_path else {
             return Ok(());
@@ -441,16 +484,26 @@ impl Persist for PiEnv {
     }
 
     fn insert(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
+        let backup = self.store_path.as_ref().map(|_| self.snapshot_store_bytes());
         self.store.insert(key, value)?;
-        self.flush_store()
-            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        if self.flush_store().is_err() {
+            if let Some(prev) = backup {
+                self.restore_store_bytes(prev);
+            }
+            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
+        }
         Ok(())
     }
 
     fn remove(&mut self, key: usize) -> CtapResult<()> {
+        let backup = self.store_path.as_ref().map(|_| self.snapshot_store_bytes());
         self.store.remove(key)?;
-        self.flush_store()
-            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        if self.flush_store().is_err() {
+            if let Some(prev) = backup {
+                self.restore_store_bytes(prev);
+            }
+            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
+        }
         Ok(())
     }
 
@@ -462,7 +515,7 @@ impl Persist for PiEnv {
     }
 
     fn disabled_credential_algorithms(&self) -> CtapResult<Vec<i64>> {
-        Ok(self.control.disabled_cred_algs())
+        self.decode_alg_list(keys::DISABLED_CREDENTIAL_ALGORITHMS)
     }
 
     fn set_disabled_credential_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
@@ -475,12 +528,11 @@ impl Persist for PiEnv {
             }
             self.insert(keys::DISABLED_CREDENTIAL_ALGORITHMS, &buf)?;
         }
-        self.control.set_cred_algs_from_store(algs.to_vec());
         Ok(())
     }
 
     fn disabled_preview_sign_algorithms(&self) -> CtapResult<Vec<i64>> {
-        Ok(self.control.disabled_ps_algs())
+        self.decode_alg_list(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS)
     }
 
     fn set_disabled_preview_sign_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
@@ -493,7 +545,6 @@ impl Persist for PiEnv {
             }
             self.insert(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, &buf)?;
         }
-        self.control.set_ps_algs_from_store(algs.to_vec());
         Ok(())
     }
 }
@@ -502,17 +553,7 @@ impl PiEnv {
     /// Loads persisted disabled credential and `previewSign` algorithm lists from `store.bin`
     /// into `ControlState` so the HTTP dashboard and live CTAP handler start in sync.
     pub fn load_persisted_algorithms_into_control(&self) {
-        let decode = |key: usize| -> Vec<i64> {
-            match self.store.find(key) {
-                Ok(Some(bytes)) => bytes
-                    .chunks_exact(8)
-                    .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        let cred = decode(keys::DISABLED_CREDENTIAL_ALGORITHMS);
-        let ps = decode(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS);
+        let (cred, ps) = self.read_persisted_algorithms();
         self.control.sync_algorithms_from_store(cred, ps);
     }
 }
@@ -726,5 +767,84 @@ mod tests {
         assert!(!control.has_pending_algorithms());
         assert_eq!(control.disabled_cred_algs(), vec![-7]);
         assert_ne!(control.algorithms_json(), before_algs_json);
+    }
+
+    #[test]
+    fn test_failed_store_write_rolls_back_in_memory_store_and_get_info() {
+        let dir = std::env::temp_dir().join(format!("fidont_tx_rollback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("store.bin");
+
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            50,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let env = PiEnv::new(Some(store_path.clone()), hid, control).unwrap();
+        let mut ctap = opensk::Ctap::new(env);
+
+        // Confirm ES256 (-7) is initially advertised in GetInfo
+        let initial_algs: Vec<i64> = ctap
+            .get_info()
+            .unwrap()
+            .algorithms
+            .unwrap()
+            .iter()
+            .map(|p| p.alg as i64)
+            .collect();
+        assert!(initial_algs.contains(&-7));
+
+        // Place a directory at store.bin.tmp so flush_store() fails with EISDIR
+        let tmp_blocker = store_path.with_extension("bin.tmp");
+        fs::create_dir_all(&tmp_blocker).unwrap();
+        let write_res = ctap
+            .env()
+            .persist()
+            .set_disabled_credential_algorithms(&[-7]);
+        let _ = fs::remove_dir_all(&tmp_blocker);
+
+        assert!(write_res.is_err(), "write to read-only dir must fail");
+        assert!(
+            ctap.env().persist().disabled_credential_algorithms().unwrap().is_empty(),
+            "in-memory store must roll back on failed flush"
+        );
+        let after_algs: Vec<i64> = ctap
+            .get_info()
+            .unwrap()
+            .algorithms
+            .unwrap()
+            .iter()
+            .map(|p| p.alg as i64)
+            .collect();
+        assert!(
+            after_algs.contains(&-7),
+            "failed algorithm write must not affect live GetInfo"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupted_scp_key_file_returns_error_without_overwriting() {
+        use crate::scp::certs::ScpKeySeeds;
+
+        let dir = std::env::temp_dir().join(format!("fidont_corrupt_scp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scp_path = dir.join("scp_keys.bin");
+        let corrupt = b"corrupted-key-data";
+        fs::write(&scp_path, corrupt).unwrap();
+
+        let res = ScpKeySeeds::load_or_create(Some(&scp_path));
+        assert!(res.is_err(), "corrupted SCP key file must return Err");
+        assert_eq!(
+            fs::read(&scp_path).unwrap(),
+            corrupt,
+            "corrupted SCP key file must not be silently overwritten"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

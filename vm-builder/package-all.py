@@ -255,41 +255,33 @@ def verify_tarball_provenance(
     expected_opensk_rev: str,
     expected_toolchain: str,
     expected_lock_sha256: str,
+    allow_missing_provenance: bool = False,
 ) -> dict:
     """Verify embedded Cargo.toml, Cargo.lock, rust-toolchain.toml, and BUILD_PROVENANCE.json
-    inside fidont-pi-bundle.tar.gz / fidont-tools.tar.gz, rejecting any mismatch."""
+    inside fidont-pi-bundle.tar.gz / fidont-tools.tar.gz, rejecting any mismatch or missing provenance."""
     mismatches: list[str] = []
     embedded_prov: dict = {}
     with tarfile.open(tar_path, "r:gz") as tf:
         members = {m.name.lstrip("./"): m for m in tf.getmembers() if m.isfile()}
 
-        # Check BUILD_PROVENANCE.json if embedded (required for bundles built with v0.2.11+)
         prov_key = next((k for k in members if k.endswith("/BUILD_PROVENANCE.json") or k == "BUILD_PROVENANCE.json"), None)
-        if prov_key is not None:
+        if prov_key is None:
+            if not allow_missing_provenance:
+                mismatches.append("missing BUILD_PROVENANCE.json")
+        else:
             raw = tf.extractfile(members[prov_key]).read().decode("utf-8")
             embedded_prov = json.loads(raw)
-            if embedded_prov.get("fidont_vm_version") != expected_version:
-                mismatches.append(
-                    f"BUILD_PROVENANCE.json fidont_vm_version={embedded_prov.get('fidont_vm_version')!r} != expected {expected_version!r}"
-                )
-            if expected_commit and embedded_prov.get("fidont_vm_commit") and embedded_prov.get("fidont_vm_commit") != expected_commit:
-                mismatches.append(
-                    f"BUILD_PROVENANCE.json fidont_vm_commit={embedded_prov.get('fidont_vm_commit')!r} != expected {expected_commit!r}"
-                )
-            if embedded_prov.get("opensk_commit") != expected_opensk_rev:
-                mismatches.append(
-                    f"BUILD_PROVENANCE.json opensk_commit={embedded_prov.get('opensk_commit')!r} != expected {expected_opensk_rev!r}"
-                )
-            if expected_toolchain and embedded_prov.get("rust_toolchain") != expected_toolchain:
-                mismatches.append(
-                    f"BUILD_PROVENANCE.json rust_toolchain={embedded_prov.get('rust_toolchain')!r} != expected {expected_toolchain!r}"
-                )
-            if embedded_prov.get("cargo_lock_sha256") != expected_lock_sha256:
-                mismatches.append(
-                    f"BUILD_PROVENANCE.json cargo_lock_sha256={embedded_prov.get('cargo_lock_sha256')!r} != expected {expected_lock_sha256!r}"
-                )
+            for field, exp in (
+                ("fidont_vm_version", expected_version),
+                ("fidont_vm_commit", expected_commit),
+                ("opensk_commit", expected_opensk_rev),
+                ("rust_toolchain", expected_toolchain),
+                ("cargo_lock_sha256", expected_lock_sha256),
+            ):
+                act = embedded_prov.get(field, "")
+                if not act or act != exp:
+                    mismatches.append(f"BUILD_PROVENANCE.json {field}={act!r} != expected {exp!r}")
 
-        # Always inspect embedded Cargo.toml / Cargo.lock / rust-toolchain.toml inside fidont-pi-bundle
         cargo_key = next((k for k in members if k.endswith("/pi-runner/Cargo.toml")), None)
         if cargo_key is not None:
             ct = tomllib.loads(tf.extractfile(members[cargo_key]).read().decode("utf-8"))
@@ -416,6 +408,7 @@ def write_release_manifest(
     files: list[Path],
     skip_audit: bool = False,
     sign_key: Path | None = None,
+    allow_missing_provenance: bool = False,
 ) -> tuple[Path, list[Path]]:
     pi_runner = repo_root / "pi-runner"
     cargo_toml = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
@@ -432,9 +425,14 @@ def write_release_manifest(
     rust_toolchain = toolchain_toml.get("toolchain", {}).get("channel", "")
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Verify optional dist-dir BUILD_PROVENANCE.json sidecar (emitted by remote VM builder) if present
+    # Verify dist-dir BUILD_PROVENANCE.json sidecar (required whenever VM/binary artifacts are present)
     dist_prov_path = dist_dir / "BUILD_PROVENANCE.json"
     dist_prov: dict = {}
+    has_vm_artifacts = any(
+        f.name.endswith((".qcow2.xz", ".utm.zip", ".vmwarevm.zip", ".ova"))
+        for f in files
+        if f.is_file()
+    )
     if dist_prov_path.is_file():
         dist_prov = json.loads(dist_prov_path.read_text(encoding="utf-8"))
         for field, expected in (
@@ -444,11 +442,30 @@ def write_release_manifest(
             ("rust_toolchain", rust_toolchain),
             ("cargo_lock_sha256", cargo_lock_sha256),
         ):
-            actual = dist_prov.get(field)
-            if actual and expected and actual != expected:
+            actual = dist_prov.get(field, "")
+            if not actual or actual != expected:
                 raise RuntimeError(
                     f"dist-dir BUILD_PROVENANCE.json mismatch on {field}: {actual!r} != expected {expected!r}"
                 )
+        # Verify EVERY builder-recorded artifact hash & size in dist_dir against actual files on disk
+        builder_artifacts = dist_prov.get("artifacts", {})
+        for art_name, rec in builder_artifacts.items():
+            art_path = dist_dir / art_name
+            if not art_path.is_file():
+                continue
+            actual_size = art_path.stat().st_size
+            actual_sha = sha256_file(art_path)
+            if rec.get("size_bytes") != actual_size or rec.get("sha256") != actual_sha:
+                raise RuntimeError(
+                    f"Builder provenance mismatch for {art_name}: "
+                    f"expected sha256={rec.get('sha256')} size={rec.get('size_bytes')}, "
+                    f"got sha256={actual_sha} size={actual_size}"
+                )
+    elif has_vm_artifacts and not allow_missing_provenance:
+        raise RuntimeError(
+            f"Missing {dist_prov_path}: release builds with VM artifacts require builder BUILD_PROVENANCE.json "
+            "(pass --allow-missing-provenance for local dev only)"
+        )
 
     audit_info = run_cargo_audit(pi_runner / "Cargo.lock", skip_audit=skip_audit)
 
@@ -464,10 +481,13 @@ def write_release_manifest(
         key=lambda d: (d["name"], d["version"]),
     )
 
+    builder_artifacts = dist_prov.get("artifacts", {}) if isinstance(dist_prov, dict) else {}
     artifacts = []
     for f in files:
         if not f.is_file():
             continue
+        actual_size = f.stat().st_size
+        actual_sha = sha256_file(f)
         embedded_prov: dict = {}
         if f.name.endswith(".tar.gz"):
             embedded_prov = verify_tarball_provenance(
@@ -477,6 +497,19 @@ def write_release_manifest(
                 expected_opensk_rev=opensk_rev,
                 expected_toolchain=rust_toolchain,
                 expected_lock_sha256=cargo_lock_sha256,
+                allow_missing_provenance=allow_missing_provenance,
+            )
+        if f.name in builder_artifacts:
+            rec = builder_artifacts[f.name]
+            if rec.get("size_bytes") != actual_size or rec.get("sha256") != actual_sha:
+                raise RuntimeError(
+                    f"Packaged artifact mismatch for {f.name}: "
+                    f"builder recorded sha256={rec.get('sha256')} size={rec.get('size_bytes')}, "
+                    f"found sha256={actual_sha} size={actual_size}"
+                )
+        elif f.name.endswith(".qcow2.xz") and builder_artifacts and not allow_missing_provenance:
+            raise RuntimeError(
+                f"VM artifact {f.name} is not listed in builder BUILD_PROVENANCE.json artifacts"
             )
         built_at = (
             embedded_prov.get("built_at_utc")
@@ -486,8 +519,8 @@ def write_release_manifest(
         artifacts.append(
             {
                 "name": f.name,
-                "size_bytes": f.stat().st_size,
-                "sha256": sha256_file(f),
+                "size_bytes": actual_size,
+                "sha256": actual_sha,
                 "target_arch": embedded_prov.get("target_arch") or infer_target_arch(f.name),
                 "fidont_vm_version": release_version,
                 "fidont_vm_commit": fidont_commit,
@@ -571,6 +604,7 @@ def main() -> int:
     ap.add_argument("--skip-audit", action="store_true", help="Skip cargo audit check (not for production releases)")
     ap.add_argument("--manifest-only", action="store_true", help="Only generate RELEASE_MANIFEST.json and SHA256SUMS.txt for existing dist artifacts")
     ap.add_argument("--sign-key", type=Path, default=None, help="Optional SSH private key to sign PROVENANCE.intoto.jsonl via ssh-keygen -Y sign")
+    ap.add_argument("--allow-missing-provenance", action="store_true", help="Allow missing BUILD_PROVENANCE.json (for local dev only)")
     args = ap.parse_args()
     dist_dir = Path(args.dist_dir).expanduser().resolve()
     repo_root = Path(__file__).resolve().parent.parent
@@ -618,7 +652,12 @@ def main() -> int:
             release_files.append(dst_mds)
 
     manifest, extra_outputs = write_release_manifest(
-        repo_root, dist_dir, release_files, skip_audit=args.skip_audit, sign_key=args.sign_key
+        repo_root,
+        dist_dir,
+        release_files,
+        skip_audit=args.skip_audit,
+        sign_key=args.sign_key,
+        allow_missing_provenance=args.allow_missing_provenance,
     )
     print(f"==> Wrote {manifest}")
     sums = write_checksums(dist_dir, release_files + extra_outputs + [manifest])

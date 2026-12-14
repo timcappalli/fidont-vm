@@ -128,9 +128,16 @@ impl ScpKeySeeds {
                 let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
             }
             let bytes = fs::read(p)?;
-            if let Some(parsed) = Self::from_bytes(&bytes) {
-                return Ok(parsed);
-            }
+            return Self::from_bytes(&bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Corrupted SCP key file at {} ({} bytes); refusing to silently replace",
+                        p.display(),
+                        bytes.len()
+                    ),
+                )
+            });
         }
         let generated = Self::random();
         if let Some(p) = path {

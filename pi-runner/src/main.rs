@@ -241,6 +241,7 @@ fn persist_pending_algorithms(
         return Ok(());
     };
     let (cred_disabled, ps_disabled) = &requested;
+    let prev_cred = ctap.env().read_persisted_algorithms().0;
 
     let res = ctap
         .env()
@@ -251,19 +252,26 @@ fn persist_pending_algorithms(
             ctap.env()
                 .persist()
                 .set_disabled_preview_sign_algorithms(ps_disabled)
-                .map_err(|e| format!("Failed to persist previewSign algorithms: {e:?}"))
+                .map_err(|e| {
+                    // Roll back credential algorithm write if previewSign write failed
+                    let _ = ctap
+                        .env()
+                        .persist()
+                        .set_disabled_credential_algorithms(&prev_cred);
+                    format!("Failed to persist previewSign algorithms: {e:?}")
+                })
         });
 
     control.clear_pending_algorithms(&requested);
     match res {
         Ok(()) => {
+            let (cred, ps) = ctap.env().read_persisted_algorithms();
             let snap = ctap.env().snapshot();
             let info = ctap.get_info().ok();
-            control.commit_algorithms(requested.0, requested.1, snap, info);
+            control.commit_algorithms(cred, ps, snap, info);
             Ok(())
         }
         Err(err) => {
-            ctap.env().load_persisted_algorithms_into_control();
             control.push_log(format!("[algorithms] {err}"));
             Err(err)
         }
@@ -580,7 +588,8 @@ fn main() {
                         }
                     }
                     if !send_failed && first_resp.is_some() {
-                        Some((ctap.env().snapshot(), ctap.get_info().ok()))
+                        let (cred, ps) = ctap.env().read_persisted_algorithms();
+                        Some((ctap.env().snapshot(), ctap.get_info().ok(), cred, ps))
                     } else {
                         None
                     }
@@ -612,8 +621,8 @@ fn main() {
                             resp0[4]
                         ));
                     }
-                    if let Some((snap, info_opt)) = snap_opt {
-                        control.commit_state_snapshot(snap, info_opt);
+                    if let Some((snap, info_opt, cred, ps)) = snap_opt {
+                        control.commit_algorithms(cred, ps, snap, info_opt);
                     }
                 }
             }

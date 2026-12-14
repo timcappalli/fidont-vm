@@ -132,12 +132,26 @@ EOF
 if [[ -f /etc/default/fidont-pi ]]; then
   echo "==> Preserving existing /etc/default/fidont-pi (saving reference template to /etc/default/fidont-pi.new)"
   install -m 0644 "$DEFAULT_CFG_TMP" /etc/default/fidont-pi.new
-  while IFS='=' read -r key val; do
-    [[ "$key" =~ ^FIDONT_[A-Z0-9_]+$ ]] || continue
-    if ! grep -q "^${key}=" /etc/default/fidont-pi; then
-      echo "${key}=${val}" >> /etc/default/fidont-pi
-    fi
-  done < "$DEFAULT_CFG_TMP"
+  python3 - /etc/default/fidont-pi "$DEFAULT_CFG_TMP" <<'PY'
+import pathlib, re, sys
+dst = pathlib.Path(sys.argv[1])
+src = pathlib.Path(sys.argv[2])
+existing_text = dst.read_text(encoding="utf-8", errors="replace")
+existing_keys = set()
+for line in existing_text.splitlines():
+    m = re.match(r"^\s*(?:export\s+)?(FIDONT_[A-Z0-9_]+)\s*=", line)
+    if m:
+        existing_keys.add(m.group(1))
+additions = []
+for line in src.read_text(encoding="utf-8").splitlines():
+    m = re.match(r"^(FIDONT_[A-Z0-9_]+)=", line)
+    if m and m.group(1) not in existing_keys:
+        additions.append(line)
+if additions:
+    if existing_text and not existing_text.endswith("\n"):
+        existing_text += "\n"
+    dst.write_text(existing_text + "\n".join(additions) + "\n", encoding="utf-8")
+PY
 else
   install -m 0644 "$DEFAULT_CFG_TMP" /etc/default/fidont-pi
 fi
@@ -181,8 +195,13 @@ fi
 
 systemctl daemon-reload
 systemctl enable fidont-usb-gadget.service fidont-pi.service
-systemctl restart fidont-usb-gadget.service || true
-systemctl restart fidont-pi.service || true
+if [[ "${NEEDS_REBOOT:-false}" == "true" ]]; then
+  echo "==> Reboot required to activate dtoverlay=dwc2; skipping immediate service restart."
+else
+  systemctl restart fidont-usb-gadget.service
+  systemctl restart fidont-pi.service
+  systemctl is-active --quiet fidont-pi.service
+fi
 
 echo ""
 echo "==> Done! Status:"
