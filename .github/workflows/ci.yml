@@ -32,7 +32,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile-path: pi-runner/Cargo.lock
+          working-directory: pi-runner
 
   build-and-test:
     name: Locked Build, Test & Offline Vendor Check
