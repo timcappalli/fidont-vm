@@ -827,7 +827,8 @@ impl ControlState {
         let packed_att_json = self.packed_attestation_json();
 
         format!(
-            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            env!("CARGO_PKG_VERSION"),
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
@@ -1616,6 +1617,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <div class="header">
   <h1 id="hdrTitle">FIDOn't Authenticator</h1>
   <div class="badges">
+    <span id="verBadge" class="badge">v-</span>
     <span id="confBadge" class="badge warn" style="display:none">CONFORMANCE TEST MODE</span>
     <span id="upBadge" class="badge">Idle</span>
     <span id="ipBadge" class="badge">IP: -</span>
@@ -1945,7 +1947,9 @@ async function pollStatus() {
       : ((s.ip_addr && s.ip_addr !== '127.0.0.1') ? s.ip_addr : (location.hostname || '127.0.0.1'));
     const vhPort = '7575';
 
-    document.getElementById('hdrTitle').textContent = `FIDOn't Authenticator — ${s.hostname || 'VM'}`;
+    const ver = s.version ? `v${s.version}` : '';
+    document.getElementById('hdrTitle').textContent = `FIDOn't Authenticator${ver ? ' ' + ver : ''} — ${s.hostname || 'VM'}`;
+    document.getElementById('verBadge').textContent = ver || 'v-';
     document.getElementById('ipBadge').textContent = isPortFwd
       ? `Host: ${clientHost} (NAT ${s.ip_addr || '10.0.2.15'})`
       : `Host: ${clientHost}`;
