@@ -303,6 +303,25 @@ cd fidont-tools
 
 ---
 
+## Building on Touchly2
+
+Run the persistent builder as the build user on Touchly2. Pass the new vendored
+Pi source archive explicitly. For example, to rebuild the saved v0.2.7 inputs:
+
+```bash
+cd ~/fidont-builds
+bin/build-touchly2.sh inputs/fidont-pi-bundle-v027-src.tar.gz
+```
+
+Each invocation retains its archive, extracted source and outputs under
+`runs/<unique-id>/{source.tar.gz,source,out}`. Cargo reuses `cache/`.
+The default build updates copies of the two `inputs/fidont-ctap23-{arm64,amd64}.qcow2`
+base images and requires sudo for loop mounts. Use `--binaries-only` to skip
+images or `--native-only` for ARM64 alone. Add `--deploy` before the archive
+only to install the ARM64 binaries and restart the local service. The legacy
+`build_v027.sh` and `build_touchly2.sh` launchers include that option.
+The installed builder comes from [build-touchly2.sh](vm-builder/build-touchly2.sh).
+
 ## Rebuilding Images & Bundles from Source
 
 Core CTAP 2.3 authenticator crates (`opensk`, `sk-cbor`, `ml-dsa`, `fn-dsa`) are pulled directly from **[ve7jtb/OpenSK](https://github.com/ve7jtb/OpenSK)** (`develop` branch) via [`pi-runner/Cargo.toml`](./pi-runner/Cargo.toml), keeping `ve7jtb/OpenSK` as the single source of truth.

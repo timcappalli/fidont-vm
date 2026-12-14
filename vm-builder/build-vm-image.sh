@@ -14,15 +14,18 @@
 #   - fidont-ctap23-<arch>-stream.vmdk  (streamOptimized VMDK for .ova / OVF 1.0)
 #
 # Usage:
-#   sudo ./build-vm-image.sh --arch arm64 --out-dir /tmp/fidont-vm-dist \
-#     --fidont-bin /tmp/fidont-pi-arm64 --vh-bin /usr/local/sbin/vhusbdarm64 \
+#   sudo ./build-vm-image.sh --arch arm64 --out-dir $HOME/fidont-builds/dist \
+#     --fidont-bin $HOME/fidont-builds/dist/fidont-pi-arm64 --vh-bin /usr/local/sbin/vhusbdarm64 \
 #     --gadget-sh /usr/local/bin/fidont-usb-gadget.sh --store-bin /var/lib/fidont/store.bin
 
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 ARCH="arm64"
-OUT_DIR="/tmp/fidont-vm-dist"
+BUILD_HOME=$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)
+: "${BUILD_HOME:?Unable to resolve build user home}"
+BUILD_ROOT="$BUILD_HOME/fidont-builds"
+OUT_DIR="$BUILD_ROOT/dist"
 FIDONT_BIN=""
 VH_BIN=""
 GADGET_SH="/usr/local/bin/fidont-usb-gadget.sh"
@@ -51,7 +54,7 @@ case "$ARCH" in
     SD_BOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootaa64.efi"
     EFI_BOOT_NAME="BOOTAA64.EFI"
     SERIAL_CONSOLE="console=ttyAMA0,115200"
-    [[ -z "$FIDONT_BIN" ]] && FIDONT_BIN="/tmp/fidont-pi-arm64"
+    [[ -z "$FIDONT_BIN" ]] && FIDONT_BIN="$OUT_DIR/fidont-pi-arm64"
     [[ -z "$VH_BIN" ]] && VH_BIN="/usr/local/sbin/vhusbdarm64"
     VH_ARCH_LINK="vhusbdarm64"
     ;;
@@ -60,8 +63,8 @@ case "$ARCH" in
     SD_BOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
     EFI_BOOT_NAME="BOOTX64.EFI"
     SERIAL_CONSOLE="console=ttyS0,115200"
-    [[ -z "$FIDONT_BIN" ]] && FIDONT_BIN="/tmp/fidont-pi-amd64"
-    [[ -z "$VH_BIN" ]] && VH_BIN="/tmp/vhusbdx86_64"
+    [[ -z "$FIDONT_BIN" ]] && FIDONT_BIN="$OUT_DIR/fidont-pi-amd64"
+    [[ -z "$VH_BIN" ]] && VH_BIN="$BUILD_ROOT/inputs/vhusbdx86_64"
     VH_ARCH_LINK="vhusbdx86_64"
     ;;
   *)
@@ -77,9 +80,9 @@ for f in "$FIDONT_BIN" "$GADGET_SH" "$VH_BIN"; do
   fi
 done
 
-WORK_DIR="/tmp/fidont-vm-build-${ARCH}"
+mkdir -p /var/tmp
+WORK_DIR=$(mktemp -d "/var/tmp/fidont-vm-build-${ARCH}.XXXXXXXX")
 ROOTFS="${WORK_DIR}/rootfs"
-rm -rf "$WORK_DIR"
 mkdir -p "$ROOTFS" "$OUT_DIR"
 
 echo "==> [${ARCH}] Bootstrapping Debian Trixie (+ trixie-updates & trixie-security) minbase rootfs via mmdebstrap..."
