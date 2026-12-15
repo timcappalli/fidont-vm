@@ -222,6 +222,23 @@ fn main() {
         );
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--metadata") {
+        let path = std::env::args_os().nth(2).expect("--metadata STORE");
+        let image = OfflineStore::open(Path::new(&path)).expect("cannot read VM store");
+        assert!(image.store.storage().num_pages() >= 16, "VM store required");
+        println!(
+            "{}",
+            fidont_pi::env::PiEnv::offline_metadata(image.store)
+                .expect("cannot generate VM metadata")
+        );
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--initialize-scp") {
+        let path = std::env::args_os().nth(2).expect("--initialize-scp PATH");
+        fidont_pi::scp::certs::ScpKeySeeds::load_or_create(Some(Path::new(&path)))
+            .expect("initialize SCP identity");
+        return;
+    }
     let mut migrate = false;
     let mut prepare = false;
     let mut issuer: Option<PathBuf> = None;

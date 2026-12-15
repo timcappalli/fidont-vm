@@ -155,3 +155,15 @@ is omitted because the experimental profiles have no established common value.
 USB profile switching requires an active gadget and the matching gadget script.
 It verifies the bound USB interfaces before saving settings. Failure triggers
 an attempt to restore the previous runtime profile.
+
+For a provisioned VM store, check the distributed statements from pi-runner with
+`fidont-provision-store --metadata STORE | python3 -B scripts/vm_metadata.py`.
+The helper initializes a copy in memory. Add `--write` to the Python command
+to refresh stable fields from a representative VM. Review the template roots
+and trust anchors separately. Per-request encrypted fields are excluded.
+
+A first deployment stages a missing store or SCP identity in the protected
+backup directory before startup. Recovery removes a newly created live file
+only if its bytes still match the staged version. Keep that backup private.
+USB mode changes verify the bound controller and requested services before
+saving settings. Stopping USB preserves the startup mode.

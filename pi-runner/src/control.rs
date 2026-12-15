@@ -97,7 +97,7 @@ struct PresenceState {
     waiting: Option<PresenceOwner>,
     decision: Option<UpDecision>,
     request: Option<[u8; 32]>,
-    denied: VecDeque<(PresenceOwner, [u8; 32], Instant)>,
+    legacy_decisions: VecDeque<(PresenceOwner, [u8; 32], Instant, UpDecision)>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +189,7 @@ impl Default for CommittedAuthenticatorState {
 }
 
 /// Coalesce changes per field, never cache an untouched list from an earlier revision.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct AlgorithmPatch {
     replace: Option<Vec<i64>>,
     toggles: std::collections::BTreeMap<i64, bool>,
@@ -396,6 +396,12 @@ impl ControlState {
             crate::env::validate_credentials(&disabled)
                 .map_err(|_| "Keep at least one credential algorithm enabled".to_string())?;
         }
+        if let Some(current) = &queue.pending
+            && current[scope] == patch
+            && let Some(id) = queue.fields.get(&(scope, field))
+        {
+            return Ok(*id);
+        }
         queue.pending.get_or_insert_with(Default::default)[scope] = patch;
         let AlgorithmQueue {
             fields, revisions, ..
@@ -557,14 +563,7 @@ impl ControlState {
     pub fn set_disabled_algorithms(&self, scope: &str, disabled: Vec<i64>) -> Result<u64, String> {
         match scope {
             "credential" | "cred" => {
-                let filtered: Vec<i64> = disabled
-                    .into_iter()
-                    .filter(|alg| {
-                        opensk::ctap::SUPPORTED_CRED_PARAMS
-                            .iter()
-                            .any(|p| p.alg as i64 == *alg)
-                    })
-                    .collect();
+                let filtered = crate::env::normalize_disabled(disabled, false)?;
                 let id = self.edit_algorithms(0, None, |patch| {
                     patch.replace = Some(filtered);
                     patch.toggles.clear();
@@ -573,12 +572,7 @@ impl ControlState {
                 Ok(id)
             }
             "preview_sign" | "previewSign" | "ps" => {
-                let filtered: Vec<i64> = disabled
-                    .into_iter()
-                    .filter(|alg| {
-                        opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(alg)
-                    })
-                    .collect();
+                let filtered = crate::env::normalize_disabled(disabled, true)?;
                 let id = self.edit_algorithms(1, None, |patch| {
                     patch.replace = Some(filtered);
                     patch.toggles.clear();
@@ -859,7 +853,7 @@ impl ControlState {
     fn close_prompt(&self, owner: PresenceOwner, cancelled: bool) {
         let mut state = self.presence.lock().unwrap();
         if cancelled {
-            state.denied.retain(|(o, _, _)| *o != owner);
+            state.legacy_decisions.retain(|(o, _, _, _)| *o != owner);
         }
         if state.waiting == Some(owner) {
             state.waiting = None;
@@ -873,18 +867,18 @@ impl ControlState {
         if state.waiting.is_none() {
             return;
         }
-        if decision == UpDecision::Decline
-            && matches!(
-                state.waiting,
-                Some(PresenceOwner::HidU2f(_) | PresenceOwner::CcidU2f)
-            )
-        {
+        if matches!(
+            state.waiting,
+            Some(PresenceOwner::HidU2f(_) | PresenceOwner::CcidU2f)
+        ) {
             let owner = state.waiting.take().unwrap();
             let request = state.request.take().unwrap_or_default();
-            if state.denied.len() >= 64 {
-                state.denied.pop_front();
+            if state.legacy_decisions.len() >= 64 {
+                state.legacy_decisions.pop_front();
             }
-            state.denied.push_back((owner, request, Instant::now()));
+            state
+                .legacy_decisions
+                .push_back((owner, request, Instant::now(), decision));
             state.decision = None;
             self.waiting_for_up.store(false, Ordering::Relaxed);
         } else {
@@ -894,12 +888,25 @@ impl ControlState {
         self.record_event(&format!("User presence {decision:?} via {source}"));
     }
 
+    pub fn clear_legacy_decisions(&self) {
+        let mut state = self.presence.lock().unwrap();
+        state.legacy_decisions.clear();
+        if matches!(
+            state.waiting,
+            Some(PresenceOwner::HidU2f(_) | PresenceOwner::CcidU2f)
+        ) {
+            state.waiting = None;
+            state.decision = None;
+            self.waiting_for_up.store(false, Ordering::Relaxed);
+        }
+    }
+
     pub fn disconnect_legacy_hid(&self) {
         self.presence
             .lock()
             .unwrap()
-            .denied
-            .retain(|(owner, _, _)| !matches!(owner, PresenceOwner::HidU2f(_)));
+            .legacy_decisions
+            .retain(|(owner, _, _, _)| !matches!(owner, PresenceOwner::HidU2f(_)));
     }
 
     pub fn poll_u2f(
@@ -912,15 +919,26 @@ impl ControlState {
         // Same lifetime as the pinned OpenSK U2F prompt. A new wait on
         // another interface must not erase a terminal response.
         state
-            .denied
-            .retain(|(_, _, at)| at.elapsed() < Duration::from_secs(10));
+            .legacy_decisions
+            .retain(|(_, _, at, _)| at.elapsed() < Duration::from_secs(10));
         if let Some(i) = state
-            .denied
+            .legacy_decisions
             .iter()
-            .position(|(o, r, _)| *o == owner && *r == request)
+            .position(|(o, r, _, _)| *o == owner && *r == request)
         {
-            state.denied.remove(i);
-            return Some(UpDecision::Decline);
+            // OpenSK has one shared prompt timer. If a different channel
+            // consumed it, let this retry renew it before granting presence.
+            let result = state.legacy_decisions[i].3;
+            if result == UpDecision::Approve && !needs_up {
+                return None;
+            }
+            state.legacy_decisions.remove(i);
+            if state.waiting == Some(owner) && state.request == Some(request) {
+                state.waiting = None;
+                state.decision = None;
+                self.waiting_for_up.store(false, Ordering::Relaxed);
+            }
+            return Some(result);
         }
         if !needs_up || state.waiting != Some(owner) || state.request != Some(request) {
             return None;
@@ -1008,38 +1026,49 @@ impl ControlState {
         if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
             return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
         }
-        self.record_event(&format!("Switching USB transport mode to '{mode}'..."));
-        self.cold_boot_requested.store(true, Ordering::SeqCst);
-        let _ccid_guard = self.pause_ccid_for_gadget_reconfig();
-
-        if mode != "stop" {
-            if let Ok(existing) = fs::read_to_string("/etc/default/fidont-pi") {
-                let mut found = false;
-                let mut updated: Vec<String> = existing
-                    .lines()
-                    .map(|l| {
-                        if l.starts_with("FIDONT_USB_MODE=") {
-                            found = true;
-                            format!("FIDONT_USB_MODE={mode}")
-                        } else {
-                            l.to_string()
-                        }
-                    })
-                    .collect();
-                if !found {
-                    updated.push(format!("FIDONT_USB_MODE={mode}"));
+        let previous = fs::read_to_string("/run/fidont-usb-mode")
+            .map_err(|e| format!("Cannot read current USB mode: {e}"))?;
+        let previous = match previous.trim() {
+            "stopped" => "stop",
+            m => m,
+        };
+        let result = usb_transaction(
+            std::path::Path::new("/etc/default/fidont-pi"),
+            "FIDONT_USB_MODE",
+            previous,
+            mode,
+            |target| {
+                self.cold_boot_requested.store(true, Ordering::SeqCst);
+                {
+                    let _guard = self.pause_ccid_for_gadget_reconfig();
+                    if self.ccid_fds_open.load(Ordering::SeqCst) {
+                        return Err("CCID endpoints still open".into());
+                    }
+                    self.run_gadget_subcmd(target)?;
                 }
-                let _ = fs::write("/etc/default/fidont-pi", updated.join("\n") + "\n");
-            }
-        }
-
-        match self.run_gadget_subcmd(mode) {
-            Ok(msg) => {
-                self.record_event(&format!("USB transport mode active: {mode}"));
+                for _ in 0..40 {
+                    if Command::new(&self.gadget_script)
+                        .args(["verify-mode", target])
+                        .output()
+                        .map_err(|e| e.to_string())?
+                        .status
+                        .success()
+                    {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+                Err(format!("USB transport {target} did not become ready"))
+            },
+        );
+        match result {
+            Ok(()) => {
+                let msg = format!("USB transport mode active: {mode}");
+                self.record_event(&msg);
                 Ok(msg)
             }
             Err(err) => {
-                self.push_log(format!("[usb] Mode switch failed: {err}"));
+                self.push_log(format!("[usb] {err}"));
                 Err(err)
             }
         }
@@ -2009,7 +2038,11 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             } else if let Some(disabled_csv) = query_param(target, "disabled") {
                 let mut parsed = Vec::new();
                 let mut parse_err = None;
-                for tok in disabled_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for tok in disabled_csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|_| !disabled_csv.is_empty())
+                {
                     match tok.parse::<i64>() {
                         Ok(v) => parsed.push(v),
                         Err(_) => {
@@ -2025,13 +2058,15 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 }
             } else if let Some(alg_str) = query_param(target, "alg") {
                 match alg_str.parse::<i64>() {
-                    Ok(alg) => {
-                        let enable = matches!(
-                            query_param(target, "enable").unwrap_or("true"),
-                            "1" | "true" | "on" | "yes"
-                        );
-                        control.set_algorithm_enabled(scope, alg, enable)
-                    }
+                    Ok(alg) => match query_param(target, "enable").unwrap_or("true") {
+                        "1" | "true" | "on" | "yes" => {
+                            control.set_algorithm_enabled(scope, alg, true)
+                        }
+                        "0" | "false" | "off" | "no" => {
+                            control.set_algorithm_enabled(scope, alg, false)
+                        }
+                        _ => Err("Invalid enable flag".into()),
+                    },
                     Err(_) => Err(format!("Invalid COSE algorithm integer: '{alg_str}'")),
                 }
             } else {
@@ -3043,12 +3078,23 @@ fn profile_transaction(
     path: &std::path::Path,
     previous: &str,
     profile: &str,
+    activate: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    usb_transaction(path, "FIDONT_USB_PROFILE", previous, profile, activate)
+}
+
+fn usb_transaction(
+    path: &std::path::Path,
+    key: &str,
+    previous: &str,
+    profile: &str,
     mut activate: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if ![previous, profile]
-        .iter()
-        .all(|v| matches!(*v, "hid" | "ccid" | "composite"))
-    {
+    if ![previous, profile].iter().all(|v| match key {
+        "FIDONT_USB_PROFILE" => matches!(*v, "hid" | "ccid" | "composite"),
+        "FIDONT_USB_MODE" => matches!(*v, "virtualhere" | "usbip" | "gadget" | "stop"),
+        _ => false,
+    }) {
         return Err("Invalid USB profile".into());
     }
     let original = fs::read_to_string(path).map_err(|e| format!("Read USB settings: {e}"))?;
@@ -3069,15 +3115,19 @@ fn profile_transaction(
             .trim_start()
             .strip_prefix("export ")
             .unwrap_or(line.trim_start());
-        if !assignment.starts_with("FIDONT_USB_PROFILE=") {
+        if !assignment.starts_with(&format!("{key}=")) {
             next.push_str(line);
         }
     }
     if !next.is_empty() && !next.ends_with('\n') {
         next.push('\n');
     }
-    next.push_str(&format!("FIDONT_USB_PROFILE={profile}\n"));
+    next.push_str(&format!("{key}={profile}\n"));
     let change = activate(profile).and_then(|_| {
+        // Stop is transient. Keep the configured startup transport.
+        if profile == "stop" {
+            return Ok(());
+        }
         if fs::read_to_string(path).map_err(|e| e.to_string())? != original {
             return Err("USB settings changed concurrently".into());
         }
@@ -3128,6 +3178,35 @@ fn usb_profile_transaction_preserves_settings_on_failure() {
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "OTHER=keep\nFIDONT_USB_PROFILE=composite\n"
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn transport_rollback_and_stop_preserve_boot_mode() {
+    let path = std::env::temp_dir().join(format!("fidont-mode-{}", rand::random::<u64>()));
+    let original = "FIDONT_USB_MODE=gadget\nFIDONT_USB_PROFILE=hid\n";
+    fs::write(&path, original).unwrap();
+    let mut calls = Vec::new();
+    let key = "FIDONT_USB_MODE";
+    assert!(
+        usb_transaction(&path, key, "gadget", "virtualhere", |v| {
+            calls.push(v.to_string());
+            if v == "virtualhere" {
+                Err("not ready".into())
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
+    );
+    assert_eq!(calls, ["virtualhere", "gadget"]);
+    usb_transaction(&path, key, "gadget", "stop", |_| Ok(())).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    usb_transaction(&path, key, "stop", "usbip", |_| Ok(())).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "FIDONT_USB_PROFILE=hid\nFIDONT_USB_MODE=usbip\n"
     );
     fs::remove_file(path).unwrap();
 }

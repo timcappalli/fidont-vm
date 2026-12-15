@@ -332,6 +332,8 @@ for ARCH in arm64 amd64; do
   if sudo test -f "$MNT/var/lib/fidont/store.bin"; then
     sudo chmod 0600 "$MNT/var/lib/fidont/store.bin"
   fi
+  # Inspect each guest store in memory using the native helper, including amd64 images.
+  sudo "$out/fidont-provision-store-linux-arm64" --metadata "$MNT/var/lib/fidont/store.bin" | python3 -B scripts/vm_metadata.py
   GUEST_KVER=$(ls -1 "$MNT/lib/modules" 2>/dev/null | head -n 1 || echo "unknown")
 
   sudo install -m 0755 "$out/fidont-pi-${ARCH}" "$MNT/usr/local/bin/fidont-pi"

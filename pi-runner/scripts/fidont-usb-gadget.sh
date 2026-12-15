@@ -550,6 +550,31 @@ case "$CMD" in
     require_root "$@"
     bind_udc_now
     ;;
+  verify-mode)
+    expected="${2:-}"
+    current="$(cat "$STATE_FILE")"
+    if [[ "$expected" == stop ]]; then
+      [[ "$current" == stopped && ! -e "$GADGET_DIR/UDC" ]] || exit 1
+      exit 0
+    fi
+    [[ "$current" == "$expected" ]] || exit 1
+    bound="$(cat "$GADGET_DIR/UDC")"
+    [[ -n "$bound" && "$bound" == "$(cat "$TARGET_UDC_FILE")" ]] || exit 1
+    case "$expected" in
+      gadget) [[ "$bound" == "$(find_hardware_udc)" ]] || exit 1 ;;
+      usbip)
+        [[ "$(cat "$NEED_EXPORT_FILE")" == true ]] && usbipd_is_running || exit 1
+        ;;
+      virtualhere)
+        vh_is_running || exit 1
+        if [[ "$(cat "$NEED_LOOPBACK_FILE")" == true ]]; then
+          usbipd_is_running && usbip port | grep -F "127.0.0.1" >/dev/null || exit 1
+        fi
+        ;;
+      *) exit 1 ;;
+    esac
+    bash "$0" verify-profile "$(get_active_profile)"
+    ;;
   verify-profile)
     expected="${2:-}"
     [[ "$expected" =~ ^(hid|ccid|composite)$ && "$(get_active_profile)" == "$expected" ]] || exit 1

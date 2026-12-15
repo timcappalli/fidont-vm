@@ -2,7 +2,7 @@
   "legalHeader": "Submission of this statement and retrieval and use of this statement indicates acceptance of the appropriate agreement located at https://fidoalliance.org/metadata/metadata-legal-terms/.",
   "aaguid": "deadbeef-0000-0000-0000-deadbeef0000",
   "description": "Fidont Post-Quantum Authenticator (ML-DSA-65 MTC Batch Attestation)",
-  "authenticatorVersion": 256,
+  "authenticatorVersion": 260,
   "protocolFamily": "fido2",
   "schema": 3,
   "upv": [
@@ -13,10 +13,6 @@
     {
       "major": 1,
       "minor": 1
-    },
-    {
-      "major": 1,
-      "minor": 2
     },
     {
       "major": 1,
@@ -91,12 +87,11 @@
     ]
   ],
   "keyProtection": [
-    "hardware"
+    "software"
   ],
   "matcherProtection": [
-    "on_chip"
+    "software"
   ],
-  "cryptoStrength": 192,
   "attachmentHint": [
     "external",
     "wired"
@@ -202,18 +197,18 @@
     "aaguid": "deadbeef000000000000deadbeef0000",
     "options": {
       "rk": true,
-      "up": true,
-      "uvAcfg": true,
-      "alwaysUv": false,
-      "credMgmt": true,
-      "authnrCfg": true,
       "clientPin": false,
-      "largeBlobs": true,
+      "up": true,
       "pinUvAuthToken": true,
+      "perCredMgmtRO": true,
+      "largeBlobs": true,
+      "authnrCfg": true,
+      "uvAcfg": true,
+      "credMgmt": true,
       "setMinPINLength": true,
       "makeCredUvNotRqd": true,
-      "ep": true,
-      "perCredMgmtRO": true
+      "alwaysUv": false,
+      "ep": false
     },
     "maxMsgSize": 16384,
     "pinUvAuthProtocols": [
@@ -293,6 +288,7 @@
     "maxSerializedLargeBlobArray": 2048,
     "forcePINChange": false,
     "minPINLength": 4,
+    "firmwareVersion": 260,
     "maxCredBlobLength": 32,
     "maxRPIDsForSetMinPINLength": 8,
     "remainingDiscoverableCredentials": 150,
@@ -304,9 +300,6 @@
       1,
       2,
       3
-    ],
-    "encIdentifier": "",
-    "encCredStoreState": "",
-    "firmwareVersion": 256
+    ]
   }
 }

@@ -207,14 +207,13 @@ fn invalid_legacy_algorithm_settings_preserved() {
         .iter()
         .flat_map(|p| (p.alg as i64).to_le_bytes())
         .collect();
-    for bad in [all, vec![1]] {
-        open()
-            .unwrap()
-            .insert(
-                opensk::api::persist::keys::DISABLED_CREDENTIAL_ALGORITHMS,
-                &bad,
-            )
-            .unwrap();
+    use opensk::api::persist::keys::*;
+    for (key, bad) in [
+        (DISABLED_CREDENTIAL_ALGORITHMS, all),
+        (DISABLED_CREDENTIAL_ALGORITHMS, vec![1]),
+        (DISABLED_PREVIEW_SIGN_ALGORITHMS, vec![1; 9]),
+    ] {
+        open().unwrap().insert(key, &bad).unwrap();
         let before = fs::read(&path).unwrap();
         assert!(open().is_err());
         let result = Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
@@ -274,4 +273,58 @@ fn shared_parent_keeps_mode() {
     assert_eq!(mode(&store), 0o600);
     assert_eq!(mode(&PackedAttestationConfig::sidecar_path(&store)), 0o600);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_approvals_follow_one_request_and_expire_on_reset() {
+    use fidont_pi::control::{PresenceOwner::*, UpDecision};
+    let c = ControlState::new(UpMode::Interactive, 0, false, PathBuf::new());
+    let a = HidU2f([1; 4]);
+    for owner in [a, CcidU2f] {
+        c.begin_request(owner, Some([8; 32]));
+        c.approve_up("test");
+    }
+    assert_eq!(c.poll_u2f(a, [9; 32], true), None);
+    assert_eq!(c.poll_u2f(a, [8; 32], true), Some(UpDecision::Approve));
+    assert_eq!(c.poll_u2f(a, [8; 32], true), None);
+    assert_eq!(c.poll_u2f(CcidU2f, [8; 32], false), None);
+    c.begin_request(CcidU2f, Some([8; 32]));
+    assert_eq!(
+        c.poll_u2f(CcidU2f, [8; 32], true),
+        Some(UpDecision::Approve)
+    );
+    for owner in [a, CcidU2f] {
+        c.begin_request(owner, Some([8; 32]));
+        c.approve_up("test");
+    }
+    c.disconnect_legacy_hid();
+    assert_eq!(c.poll_u2f(a, [8; 32], true), None);
+    c.clear_legacy_decisions();
+    assert_eq!(c.poll_u2f(CcidU2f, [8; 32], true), None);
+}
+
+#[test]
+fn strict_replacements_and_idempotent_toggles() {
+    let c = ControlState::new(UpMode::Interactive, 0, false, PathBuf::new());
+    let id = c.set_algorithm_enabled("cred", -7, false).unwrap();
+    assert_eq!(id, c.set_algorithm_enabled("cred", -7, false).unwrap());
+    for scope in ["cred", "ps"] {
+        assert!(c.set_disabled_algorithms(scope, vec![123456789]).is_err());
+    }
+    let (batch, list, _) = c.take_algorithms((vec![], vec![])).unwrap();
+    assert_eq!(list, vec![-7]);
+    c.finish_algorithms(batch, true);
+    assert_eq!(c.revision("algorithms", Some(id)), Some((id, "committed")));
+    let id = c
+        .set_disabled_algorithms("cred", vec![-7, -35, -7])
+        .unwrap();
+    assert_eq!(
+        id,
+        c.set_disabled_algorithms("cred", vec![-35, -7]).unwrap()
+    );
+    let all = opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS;
+    c.set_disabled_algorithms("ps", all.to_vec()).unwrap();
+    let (_, cred, ps) = c.take_algorithms((vec![], vec![])).unwrap();
+    assert_eq!(cred, vec![-35, -7]);
+    assert!(all.iter().all(|a| ps.contains(a)));
 }

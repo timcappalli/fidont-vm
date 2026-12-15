@@ -102,6 +102,16 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Cannot sign"):
             self.run_manifest(self.exe, skip_audit=True, sign_key=self.disk)
 
+    def test_vm_metadata(self):
+        from vm_metadata import check
+        folder = ROOT / "metadata"
+        live = json.loads((folder / "fidont_mds3_metadata.json").read_text())
+        live["authenticatorGetInfo"]["encIdentifier"] = "per-request"
+        check(folder, live)
+        live["authenticatorGetInfo"]["firmwareVersion"] += 1
+        with self.assertRaises(ValueError):
+            check(folder, live)
+
     def test_ordered_algorithm_identity(self):
         status = {"algorithms": {"credential": [{"alg": n, "enabled": True} for n in [-7, -9]]}}
         def check(ids):
@@ -206,6 +216,8 @@ class ReleaseTests(unittest.TestCase):
         (root / "bin/fidont-pi").write_bytes(self.exe.read_bytes())
         for arch in pkg.TARGETS:
             (root / f"bin/fidont-provision-store-linux-{arch}").write_bytes(self.helper(arch))
+        for executable in (root / "bin").iterdir():
+            executable.chmod(0o755)
         prov = {**self.source, "target_arch": "aarch64", "bundle_kind": "release",
                 "prebuilt_binaries_verified": True, "application": self.app}
         archive = self.dist / "fidont-pi-bundle.tar.gz"
@@ -220,7 +232,23 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "identity/digest"):
             pack()
         prov["fidont_pi_arm64_sha256"] = pkg.sha256_file(self.exe)
+        with patch.object(pkg, "verify_builder", side_effect=RuntimeError("independent check")):
+            with self.assertRaisesRegex(RuntimeError, "independent check"):
+                pack()
+        with self.assertRaises(RuntimeError):
+            pack()  # Archive includes amd64 helper absent from independent records.
+        amd = {**self.app, "build": {**self.app["build"], "target": pkg.TARGETS["amd64"]}}
+        self.builder["applications"]["amd64"] = amd
+        for name, content in (("fidont-pi-amd64", b"FIDONT_BUILD_IDENTITY=" + json.dumps(amd).encode() + bytes(1)),
+                              ("fidont-provision-store-linux-amd64", self.helper("amd64"))):
+            (self.dist / name).write_bytes(content)
+            self.records[name] = file_record(self.dist / name)
         self.assertTrue(pack()["provenance_verified"])
+        for executable in (root / "bin").iterdir():
+            executable.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, "executable mode"):
+                pack()
+            executable.chmod(0o755)
         unit = root / "pi-runner/systemd/fidont-pi.service"
         original = unit.read_bytes()
         unit.unlink()

@@ -82,6 +82,15 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
             .collect();
         validate_credentials(&disabled).map_err(|_|image_error("no enabled credential algorithm; restore a store with at least one enabled algorithm"))?;
     }
+    if let Some(bytes) = store
+        .find(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS)
+        .map_err(image_error)?
+        && bytes.len() % 8 != 0
+    {
+        return Err(image_error(
+            "malformed disabled previewSign list; restore a valid store backup",
+        ));
+    }
     match store.find(IMAGE_RECORD).map_err(image_error)? {
         Some(record) if record == image_record(store)? => Ok(()),
         None if matches!(store.storage().num_pages(), 16 | 32 | 64) => Ok(()),
@@ -388,6 +397,27 @@ impl PiEnv {
         Ok(env)
     }
 
+    /// Read the VM profile without persisting any startup changes to the image.
+    pub fn offline_metadata(store: Store<BufferStorage>) -> std::io::Result<String> {
+        validate_image(&store)?;
+        let control = Arc::new(ControlState::new(
+            UpMode::Interactive,
+            0,
+            false,
+            PathBuf::new(),
+        ));
+        let mut env = Self::new(
+            None,
+            SharedHid::new(crate::hid::MemoryHidTransport::default()),
+            control.clone(),
+        )?;
+        env.store = store;
+        control.publish_authenticator(&mut opensk::Ctap::new(env), None);
+        control
+            .mds3_metadata_json()
+            .ok_or_else(|| image_error("GetInfo unavailable"))
+    }
+
     /// OpenSK may perform several inserts and deletes per logical update. Only
     /// the completed image is made visible, and only after a successful rename.
     pub(crate) fn edit_image<T>(
@@ -419,6 +449,9 @@ impl PiEnv {
 
     fn decode_alg_list(&self, key: usize) -> CtapResult<Vec<i64>> {
         match self.store.find(key)? {
+            Some(bytes) if bytes.len() % 8 != 0 => {
+                Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)
+            }
             Some(bytes) => Ok(bytes
                 .chunks_exact(8)
                 .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
@@ -972,4 +1005,22 @@ pub(crate) fn validate_credentials(disabled: &[i64]) -> CtapResult<()> {
         return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
     }
     Ok(())
+}
+
+pub(crate) fn normalize_disabled(mut values: Vec<i64>, preview: bool) -> Result<Vec<i64>, String> {
+    for &alg in &values {
+        let known = if preview {
+            opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(&alg)
+        } else {
+            opensk::ctap::SUPPORTED_CRED_PARAMS
+                .iter()
+                .any(|p| p.alg as i64 == alg)
+        };
+        if !known {
+            return Err(format!("Unsupported algorithm identifier {alg}"));
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    Ok(values)
 }

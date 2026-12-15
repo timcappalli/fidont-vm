@@ -10,7 +10,8 @@ import sys
 import tempfile
 
 STORE = "var/lib/fidont/store.bin"
-STATE = (STORE, "var/lib/fidont/scp_keys.bin", "var/lib/fidont/packed_attestation.json",
+SCP = "var/lib/fidont/scp_keys.bin"
+STATE = (STORE, SCP, "var/lib/fidont/packed_attestation.json",
          "etc/default/fidont-pi", "etc/systemd/system/fidont-pi.service")
 BIN = ("fidont-pi", "fidont-provision-store", "fidont-usb-gadget.sh")
 FILES = STATE + tuple("usr/local/bin/" + name for name in BIN)
@@ -87,10 +88,21 @@ def prepare(root, backup, previous, candidate, tool, runner, gadget):
             raise ValueError(f"missing candidate executable {name}")
         replace(Path(source), staged / name, 0o700, sha)
         plan["executables"]["usr/local/bin/" + name] = sha
-    if plan["files"][STORE]["sha256"]:
-        subprocess.run([staged / BIN[1], "--store", backup / STORE, "--prepare-deployment",
-                        "--out", backup / "candidate.bin"], check=True)
-        plan["migration"] = digest(backup / "candidate.bin")
+    helper = staged / BIN[1]
+    source = backup / STORE
+    if not plan["files"][STORE]["sha256"]:
+        source = backup / "blank.bin"
+        source.write_bytes(bytes([255]) * (64 * 4096))
+    subprocess.run([helper, "--store", source, "--prepare-deployment",
+                    "--out", backup / "candidate.bin"], check=True)
+    plan["migration"] = digest(backup / "candidate.bin")
+    if not plan["migration"]:
+        raise ValueError("missing initialized store")
+    if not plan["files"][SCP]["sha256"]:
+        subprocess.run([helper, "--initialize-scp", backup / "candidate.scp"], check=True)
+        plan["initial_scp"] = digest(backup / "candidate.scp")
+        if not plan["initial_scp"]:
+            raise ValueError("missing staged identity")
     with (backup / "plan.json").open("x") as f:
         json.dump(plan, f, indent=2)
         f.flush()
@@ -105,18 +117,31 @@ def apply(root, backup, rollback):
     if (plan["format"] != 3 or set(records) != set(FILES)
             or set(plan["executables"]) != set(FILES) - set(STATE)):
         raise ValueError("unsupported recovery journal")
+    candidates = dict(plan["executables"])
+    if plan.get("migration"):
+        candidates[STORE] = plan["migration"]
+    if plan.get("initial_scp"):
+        if records[SCP]["sha256"] is not None:
+            raise ValueError("cannot replace an existing SCP identity")
+        candidates[SCP] = plan["initial_scp"]
     for name in FILES:
         original = records[name]["sha256"]
         if digest(backup / name) != original:
             raise ValueError(f"damaged backup for {name}")
         current = digest(root / name)
-        expected = plan.get("migration") if name == STORE else plan["executables"].get(name)
+        expected = candidates.get(name)
         if current != original and not (rollback and expected and current == expected):
             raise ValueError(f"{name} changed independently. Preserve current state and reconcile manually")
         if not rollback and name not in STATE:
             if not expected or digest(backup / "executables" / Path(name).name) != expected:
                 raise ValueError(f"damaged staged executable {name}")
     if not rollback:
+        for name, artifact in ((STORE, "candidate.bin"), (SCP, "candidate.scp")):
+            if name in candidates and digest(backup / artifact) != candidates[name]:
+                raise ValueError(f"damaged staged state for {name}")
+        (root / STORE).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if SCP in candidates:
+            replace(backup / "candidate.scp", root / SCP, 0o600, candidates[SCP])
         if plan.get("migration"):
             replace(backup / "candidate.bin", root / STORE, 0o600, plan["migration"])
         for name, sha in plan["executables"].items():

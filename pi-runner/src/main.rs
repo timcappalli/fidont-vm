@@ -365,6 +365,7 @@ fn main() {
             hid_for_build.clone(),
             ctrl_for_build.clone(),
         )?;
+        ctrl_for_build.clear_legacy_decisions();
         let mut ctap = Ctap::new(env);
         let applied = PackedAttestationConfig::load_or_default(&store_path);
         ctrl_for_build.publish_authenticator(&mut ctap, Some(applied));
@@ -701,23 +702,25 @@ mod algorithm_tests {
         for block_flush in [false, true] {
             // Reject an oversized second entry, then fail a valid pair at file write.
             let blocker = path.with_extension("saved");
-            let next_ps = if block_flush {
+            if block_flush {
                 fs::rename(&path, &blocker).unwrap();
                 fs::create_dir(&path).unwrap();
-                vec![]
-            } else {
-                vec![ps; 1024]
-            };
-            control
-                .set_disabled_algorithms("credential", vec![-7])
-                .unwrap();
-            control.set_disabled_algorithms("ps", next_ps).unwrap();
-            assert!(persist_pending_algorithms(&mut ctap, &control).is_err());
-            if block_flush {
+                control
+                    .set_disabled_algorithms("credential", vec![-7])
+                    .unwrap();
+                control.set_disabled_algorithms("ps", vec![]).unwrap();
+                assert!(persist_pending_algorithms(&mut ctap, &control).is_err());
                 fs::remove_dir(&path).unwrap();
                 fs::rename(blocker, &path).unwrap();
+                assert_eq!(control.revision("algorithms", None).unwrap().1, "failed");
+            } else {
+                // Exercise the storage boundary directly, since the API deduplicates requests.
+                assert!(
+                    ctap.env()
+                        .update_algorithms(Some(&[-7]), Some(&[ps; 1024]))
+                        .is_err()
+                );
             }
-            assert_eq!(control.revision("algorithms", None).unwrap().1, "failed");
             assert!(!control.has_pending_algorithms());
             assert_eq!(control.algorithms_json(), dashboard);
             assert_eq!(control.mds3_metadata_json().unwrap(), metadata);

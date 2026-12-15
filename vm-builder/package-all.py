@@ -319,6 +319,9 @@ def verify_tarball_provenance(
             allowed.update(f"bin/fidont-provision-store-linux-{arch}" for arch in TARGETS)
             if root == "fidont-pi-bundle":
                 allowed.add("bin/fidont-pi")
+        for name in allowed & members.keys():
+            if not members[name].mode & 0o100:
+                raise RuntimeError(f"Missing executable mode: {name}")
         if any(k.startswith(("bin/", "pi-runner/bin/")) and k not in allowed for k in members):
             raise RuntimeError("Unexpected bundled executable")
         contents = {}
@@ -622,6 +625,10 @@ def write_release_manifest(
                 f, release_version, fidont_commit, opensk_rev, rust_toolchain,
                 cargo_lock_sha256, digest, dirty, vendor_sha, allow_missing_provenance,
             )
+            if embedded_prov.get("bundle_kind") == "release" and not allow_missing_provenance and not dist_prov:
+                if not (dist_dir / "BUILD_PROVENANCE.json").is_file():
+                    raise RuntimeError("Missing independent builder records for release archive")
+                dist_prov = verify_builder(dist_dir, expected, names)
             details["bundle_kind"] = embedded_prov.get("bundle_kind")
             if "application" in embedded_prov:
                 details["application"] = embedded_prov["application"]

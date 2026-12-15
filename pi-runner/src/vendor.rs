@@ -194,10 +194,14 @@ fn process_vendor_configure(
         }
 
         if let Some(algs) = params.disabled_credential_algorithms {
+            let algs = crate::env::normalize_disabled(algs, false)
+                .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
             crate::env::validate_credentials(&algs)?;
             image.set_disabled_credential_algorithms(&algs)?;
         }
         if let Some(algs) = params.disabled_preview_sign_algorithms {
+            let algs = crate::env::normalize_disabled(algs, true)
+                .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
             image.set_disabled_preview_sign_algorithms(&algs)?;
         }
         Ok(response)

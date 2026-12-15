@@ -58,6 +58,28 @@ class Recovery(unittest.TestCase):
         self.assertFalse(config.exists())
         self.assertEqual(self.binary.read_bytes(), b"new")
 
+    def test_first_boot(self):
+        scp = self.root / state.SCP
+        self.store.unlink()
+        scp.unlink()
+        backup = self.root / "fresh"
+        plan = state.snapshot(self.root, backup, "old", "new")
+        self.stage(plan, backup, b"upgrade")
+        for key, name in (("migration", "candidate.bin"), ("initial_scp", "candidate.scp")):
+            (backup / name).write_bytes(name.encode())
+            plan[key] = state.digest(backup / name)
+        (backup / "plan.json").write_text(json.dumps(plan))
+        state.apply(self.root, backup, False)
+        self.assertEqual(scp.read_bytes(), b"candidate.scp")
+        scp.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            state.apply(self.root, backup, True)
+        self.assertEqual(scp.read_bytes(), b"changed")
+        scp.write_bytes(b"candidate.scp")
+        state.apply(self.root, backup, True)
+        self.assertFalse(scp.exists() or self.store.exists())
+        self.assertTrue((backup / "candidate.scp").exists())
+
     def test_later_binary_survives(self):
         self.binary.write_bytes(b"later")
         with self.assertRaisesRegex(ValueError, "changed independently"):
