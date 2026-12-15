@@ -62,6 +62,18 @@ Scriptable REST endpoints:
 - `POST /api/deny`
 - `POST /api/mode?up=auto` or `POST /api/mode?up=interactive`
 - `POST /api/power-cycle`
+- `GET /api/credentials` lists the discoverable credentials stored on the
+  authenticator. Add `?id=<hex credential ID>` for one credential. Each entry
+  includes the RP ID, user handle and names, credential ID (hex and base64url),
+  algorithm, credProtect level, credBlob size, largeBlobKey presence and
+  whether the credential is enabled. Private keys are never returned.
+- `POST /api/credentials?id=<hex>&action=delete|disable|enable` changes one
+  credential immediately. A disabled credential stays in the store but is
+  hidden from GetAssertion, CredentialManagement and excludeList checks until
+  it is enabled again. Enabling fails with HTTP 409 if an enabled credential
+  for the same RP and user handle exists, or if resident key storage is full.
+  If CTAP is busy, for example waiting for a touch, the request fails with
+  HTTP 503 and is not queued. A credential reset removes disabled credentials too.
 
 ---
 

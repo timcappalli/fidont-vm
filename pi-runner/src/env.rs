@@ -476,6 +476,22 @@ impl PiEnv {
         })
     }
 
+    /// Delete, disable or enable one stored credential in a single image
+    /// transaction. Returns whether the store changed.
+    pub fn manage_credential(
+        &mut self,
+        credential_id: &[u8],
+        action: crate::credentials::CredentialAction,
+    ) -> Result<bool, crate::credentials::CredentialError> {
+        let max = self.customization.max_supported_resident_keys();
+        let plan = crate::credentials::plan(&*self, credential_id, action, max)?;
+        if plan.is_noop() {
+            return Ok(false);
+        }
+        self.edit_image(|image| plan.apply(image))?;
+        Ok(true)
+    }
+
     fn decode_alg_list(&self, key: usize) -> CtapResult<Vec<i64>> {
         match self.store.find(key)? {
             Some(bytes) if bytes.len() % 8 != 0 => {

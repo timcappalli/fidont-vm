@@ -4,7 +4,8 @@ use fidont_pi::attestation::{PackedAttestationConfig, generate_packed_attestatio
 use fidont_pi::ccid::fido_applet::CtapSmartCardDispatcher;
 use fidont_pi::ccid::usb_ffs::spawn_ccid_ffs_worker;
 use fidont_pi::control::{
-    CcidSecurityPolicy, ControlState, PresenceOwner, UpDecision, UpMode, build_info_json,
+    CcidSecurityPolicy, ControlState, CredentialRequestError, PresenceOwner, UpDecision, UpMode,
+    build_info_json,
 };
 use fidont_pi::env::PiEnv;
 use fidont_pi::gpio::{self, GpioConfig};
@@ -317,6 +318,41 @@ fn apply_pending_packed_attestation(
     outcome
 }
 
+/// Dashboard credential management. Wait briefly for CTAP, then fail rather
+/// than queue: a request waiting for touch can hold the lock for 30 s, and the
+/// HTTP server is single-threaded.
+fn install_credential_management(ctap_shared: &Arc<Mutex<Ctap<PiEnv>>>, control: &Arc<ControlState>) {
+    // Weak handles: CTAP's environment already owns the control state.
+    let ctap_weak = Arc::downgrade(ctap_shared);
+    let ctrl = Arc::downgrade(control);
+    control.set_manage_credential_fn(move |id, action| {
+        let ctap_shared = ctap_weak.upgrade().ok_or(CredentialRequestError::Unavailable)?;
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let mut ctap = loop {
+            match ctap_shared.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(CredentialRequestError::Busy);
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(CredentialRequestError::Unavailable);
+                }
+            }
+        };
+        let changed = ctap
+            .env()
+            .manage_credential(id, action)
+            .map_err(CredentialRequestError::Refused)?;
+        if changed && let Some(ctrl) = ctrl.upgrade() {
+            ctrl.publish_authenticator(&mut ctap, None);
+        }
+        Ok(changed)
+    });
+}
+
 fn main() {
     let args = parse_args();
     let control = Arc::new(ControlState::new(
@@ -418,6 +454,8 @@ fn main() {
             }
         });
     }
+
+    install_credential_management(&ctap_shared, &control);
 
     let _http_handle = if let Some(addr) = args.http_addr.clone() {
         match fidont_pi::control::spawn_http_server(addr, control.clone()) {
@@ -1073,4 +1111,112 @@ fn legacy_presence_only_on_complete_message() {
     assert!(!f.complete(&p));
     p[4] = 0;
     assert!(!f.complete(&p));
+}
+
+#[cfg(test)]
+mod credential_management_tests {
+    use super::*;
+    use fidont_pi::control::CredentialRequestError;
+    use fidont_pi::credentials::{CredentialAction, CredentialError};
+    use fidont_pi::hid::MemoryHidTransport;
+    use opensk::ctap::data_formats::{PublicKeyCredentialSource, PublicKeyCredentialType};
+    use std::fs;
+
+    fn open(path: &std::path::Path) -> (Arc<Mutex<Ctap<PiEnv>>>, Arc<ControlState>) {
+        let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+        let hid = SharedHid::new(MemoryHidTransport::default());
+        let env = PiEnv::new(Some(path.to_owned()), hid, control.clone()).unwrap();
+        let mut ctap = Ctap::new(env);
+        control.publish_authenticator(&mut ctap, None);
+        let shared = Arc::new(Mutex::new(ctap));
+        install_credential_management(&shared, &control);
+        (shared, control)
+    }
+
+    fn stored(id: u8, rp: &str) -> Vec<u8> {
+        let source = PublicKeyCredentialSource {
+            key_type: PublicKeyCredentialType::PublicKey,
+            credential_id: vec![id; 32],
+            wrapped_private_key: sk_cbor::cbor_array![
+                sk_cbor::cbor_int!(-49),
+                sk_cbor::cbor_bytes!(vec![7; 32])
+            ],
+            rp_id: rp.into(),
+            user_handle: vec![id],
+            user_display_name: Some("Alice".into()),
+            cred_protect_policy: None,
+            creation_order: u64::from(id),
+            user_name: Some("alice@example.com".into()),
+            user_icon: None,
+            cred_blob: None,
+            large_blob_key: Some(vec![0; 32]),
+            third_party_payment: false,
+        };
+        let mut out = Vec::new();
+        opensk::ctap::cbor_write(source.into(), &mut out).unwrap();
+        out
+    }
+
+    fn resident_keys(control: &ControlState) -> usize {
+        control.committed_state().snapshot.resident_keys
+    }
+
+    #[test]
+    fn dashboard_actions_persist_across_restart_and_reset() {
+        let dir = std::env::temp_dir().join(format!("fidont-creds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.bin");
+        let (a, b) = (vec![1u8; 32], vec![2u8; 32]);
+        {
+            let (ctap, control) = open(&path);
+            {
+                let mut ctap = ctap.lock().unwrap();
+                ctap.env().insert(1700, &stored(1, "a.example")).unwrap();
+                ctap.env().insert(1701, &stored(2, "b.example")).unwrap();
+                control.publish_authenticator(&mut ctap, None);
+            }
+            let json = control.credentials_json();
+            assert!(json.starts_with("{\"total\":2,\"enabled\":2,\"disabled\":0,"), "{json}");
+            assert!(json.contains("\"alg_name\":\"ML-DSA-65\""));
+            assert!(control.credential_json(&a).unwrap().contains("alice@example.com"));
+
+            assert!(control.manage_credential(&a, CredentialAction::Disable).unwrap());
+            assert!(!control.manage_credential(&a, CredentialAction::Disable).unwrap());
+            assert_eq!(resident_keys(&control), 1);
+            assert!(control.credential_json(&a).unwrap().contains("\"enabled\":false"));
+
+            // A CTAP request holding the lock makes the action fail, not queue.
+            let held = ctap.lock().unwrap();
+            assert!(matches!(
+                control.manage_credential(&b, CredentialAction::Delete),
+                Err(CredentialRequestError::Busy)
+            ));
+            drop(held);
+            assert!(matches!(
+                control.manage_credential(&[9; 32], CredentialAction::Delete),
+                Err(CredentialRequestError::Refused(CredentialError::NotFound))
+            ));
+        }
+        {
+            // Sealed image reopens with the disabled credential intact.
+            let (ctap, control) = open(&path);
+            assert!(control.credentials_json().contains("\"disabled\":1,"));
+            assert_eq!(resident_keys(&control), 1);
+            assert!(control.manage_credential(&a, CredentialAction::Enable).unwrap());
+            assert_eq!(resident_keys(&control), 2);
+            assert!(control.manage_credential(&b, CredentialAction::Delete).unwrap());
+            assert!(control.credential_json(&b).is_none());
+            assert!(control.manage_credential(&a, CredentialAction::Disable).unwrap());
+
+            let mut ctap = ctap.lock().unwrap();
+            ctap.env().persist().reset().unwrap();
+            control.publish_authenticator(&mut ctap, None);
+            assert!(control.credentials_json().starts_with("{\"total\":0,"));
+        }
+        let (_ctap, control) = open(&path);
+        assert!(control.credentials_json().starts_with("{\"total\":0,"));
+        assert!(control.credential_json(&a).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
