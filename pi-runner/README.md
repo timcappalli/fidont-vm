@@ -120,10 +120,17 @@ stored certificate. For an externally provisioned Pi store, stop the runner
 and use the offline utility with `--store store.bin --root-pem issuer.pem
 --out updated.bin`. This optional operation requires OpenSSL and verifies the
 leaf against the supplied single PEM issuer before binding it to the image.
+The helper also derives the packed public key and compares it to the leaf's
+SubjectPublicKeyInfo. This applies to raw packed keys and classical MTC pairs.
+A mismatched classical replacement fails even without an issuer argument.
 Keep the original file until the updated image is tested.
+The two reference issuers are stored by SHA-256 fingerprint. Other external
+issuer certificates can occupy up to 1,973 DER bytes across keys 37 and 39.
+An oversized or unverified certificate leaves the original image unchanged.
+The reader still accepts legacy single-record issuer profiles.
 
-Pi stores use persistent keys 37 (profile) and 38 (FIDONT01 geometry and
-SHA-256 of logical records). This detects accidental damage to active records.
+Pi stores use persistent keys 37 (profile), 38 (FIDONT01 geometry and
+SHA-256 of logical records) and 39 (optional issuer continuation). This detects accidental damage to active records.
 It does not authenticate the file. Legacy 16, 32 and 64 page images migrate
 on first write or with `fidont-provision-store --store old.bin --migrate-store
 --out updated.bin`. Use a separate output file. Six-page Nordic stores keep
@@ -135,6 +142,8 @@ values. Each kind retains 64 outcomes in memory. Queued edits may be merged
 into a successor revision. Terminal states are committed, failed or superseded.
 Restart clears the history.
 
+The Touchly2 builder verifies all requested outputs and their manifest before
+activating a deployment. Native-only builds check just the ARM64 binaries.
 Touchly2 deployment stops the service and saves a protected recovery directory
 under `/var/backups/fidont-deploy`. It includes secrets. Restrict access to root.
 After an interrupted upgrade, keep the service stopped and run
@@ -143,9 +152,13 @@ matching runner tree. Verify the restored version and start the service.
 If state has changed since migration, preserve both copies and reconcile
 manually. Automated recovery will refuse to overwrite later changes.
 
-Deployment journal format 3 stages all three executables and verifies the
+Deployment journal format 4 snapshots the gadget and VirtualHere units,
+stages all three executables and verifies the
 candidate store across two offline startups before migration. Recovery refuses
-unrecognized executables. Use the matching recovery script for older journals.
+unrecognized executables. Format 3 journals remain recoverable. Existing
+VirtualHere units lose the obsolete ordering after the gadget on deployment
+and in guest images. Local command paths are preserved. Deployment reloads
+systemd and checks the effective ordering before restarting the runner.
 Invalid stored algorithm lists require restoring a known good store.
 
 The Pi and VM dynamic metadata describe software key and matcher protection.
@@ -156,13 +169,35 @@ USB profile switching requires an active gadget and the matching gadget script.
 It verifies the bound USB interfaces before saving settings. Failure triggers
 an attempt to restore the previous runtime profile.
 
-For a provisioned VM store, check the distributed statements from pi-runner with
-`fidont-provision-store --metadata STORE --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem | python3 -B scripts/vm_metadata.py`.
-The helper initializes a copy in memory. Add `--write` to the Python command
-to refresh stable fields from a representative VM. The helper checks the packed leaf against the supplied issuer. The checker
-compares both root fingerprints and the separate MTC anchor files. Runtime
-metadata retains the current credential capacity. Distributed statements omit
-that count and per-request encrypted fields.
+Dashboard status uses cached network discovery and a background daemon probe with a two-second timeout.
+When no result is available, the dashboard shows UNKNOWN and the status API
+returns `daemon_status_known=false`.
+
+The Touchly2 builder locks and snapshots the base images, verifies the
+snapshots, and binds the verified packed issuer only in the guest copies.
+Check a provisioned guest from the bundled pi-runner directory with
+
+```sh
+fidont-provision-store --vm-mtc STORE > guest.mtc
+fidont-provision-store --vm-metadata STORE | python3 -B scripts/vm_metadata.py --mtc-evidence guest.mtc
+```
+
+Both commands read the same store. The VM metadata envelope and every proof
+record carry the store SHA-256. The verifier also matches each proof AAGUID
+to GetInfo. Publication requires evidence. Use plain `--metadata STORE` for a
+standalone statement without the verification envelope.
+The proof check derives the public key from each provisioned MTC credential
+and reconstructs its subtree using the stored descriptor and AAGUID.
+The normal metadata path must resolve the issuer after reopening the store.
+Using `--metadata STORE --root-pem issuer.pem` is diagnostic only.
+Add `--write` to the Python command to validate the full set and exchange
+the staged metadata directory atomically on macOS or Linux. Refreshing
+requires directory exchange support and write access to the parent.
+The publisher validates the algorithm list, versions, AAGUID, firmware,
+attestation formats and attachment hints against GetInfo. Writers serialize
+through a lock on the parent directory. If an external edit races the swap,
+inspect the preserved directory reported by the error before retrying.
+Distributed statements omit per-request encrypted fields and remaining capacity.
 
 A first deployment stages a missing store or SCP identity in the protected
 backup directory before startup. Recovery removes a newly created live file

@@ -100,6 +100,19 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
+    // Resolve compact issuer fingerprints without requiring a runtime file.
+    let roots = Command::new("python3")
+        .args(["-c", r#"
+import base64, json, os, pathlib
+out = pathlib.Path(os.environ["OUT_DIR"])
+roots = json.loads(pathlib.Path("../metadata/fidont_mds3_metadata.json").read_text())["attestationRootCertificates"]
+for index, root in enumerate(roots[:2]):
+    (out / f"root{index}.der").write_bytes(base64.b64decode(root, validate=True))
+assert len(roots) == 2
+"#])
+        .status()
+        .expect("Python required for reference issuers");
+    assert!(roots.success(), "invalid reference issuers");
     let digest = Command::new("python3")
         .args(["-B", "scripts/release_provenance.py"])
         .output()

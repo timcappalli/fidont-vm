@@ -185,7 +185,7 @@ fn process_vendor_configure(
             if current.as_ref().map(|v| &v.certificate)
                 != existing_attestation.as_ref().map(|v| &v.certificate)
             {
-                image.remove(crate::attestation::PACKED_PROFILE)?;
+                crate::attestation::clear_profile(image)?;
             }
         }
         if let Some(aaguid_bytes) = params.aaguid {

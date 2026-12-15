@@ -148,15 +148,56 @@ def bundle_inventory(root):
             for p in sorted(root.rglob("*")) if p.is_file() and p != root / "BUILD_PROVENANCE.json"}
 
 
-def source_files(root):
+def verify_outputs(out, native_only, images):
+    """Reopen the completed manifest and artifacts before touching the service."""
+    manifest = json.loads((out / "BUILD_PROVENANCE.json").read_text())
+    targets = {"arm64"} if native_only else set(TARGETS)
+    expected = set()
+    for arch in targets:
+        expected.update((f"fidont-pi-{arch}", f"fidont-provision-store-linux-{arch}"))
+        if images:
+            expected.update((f"fidont-ctap23-{arch}.qcow2", f"FIDOnt-CTAP23-{arch}.qcow2.xz",
+                             f"fidont-ctap23-{arch}.vmdk", f"fidont-ctap23-{arch}-stream.vmdk"))
+    if (set(manifest["applications"]) != targets or set(manifest["helpers"]) != targets
+            or set(manifest["base_images"]) != (targets if images else set())
+            or set(manifest["artifacts"]) != expected):
+        raise RuntimeError("Incomplete build outputs")
+    for name in expected:
+        record = file_record(out / name)
+        if not record["size_bytes"]:
+            raise RuntimeError(f"Empty output {name}")
+        check_record(name, manifest["artifacts"][name], record)
+
+
+def source_candidates(root):
     root = Path(root)
     for pattern in ("pi-runner/Cargo.toml", "pi-runner/Cargo.lock", "pi-runner/build.rs",
                     "pi-runner/rust-toolchain.toml", "pi-runner/install-pi5.sh", "pi-runner/package-bundle.sh",
                     "pi-runner/src/**/*.rs", "pi-runner/systemd/*.service", "pi-runner/tests/*.rs",
                     "pi-runner/scripts/*.py", "pi-runner/scripts/*.sh", *("metadata/" + n for n in METADATA)):
         for p in root.glob(pattern):
-            if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store":
+            if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts and p.name != ".DS_Store":
                 yield p.relative_to(root).as_posix()
+
+
+def source_files(root):
+    import subprocess
+    root = Path(root)
+    actual = set(source_candidates(root))
+    if (root / ".git").exists():
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "metadata", "pi-runner"], cwd=root)
+        allowed = set(tracked.decode().split(chr(0)))
+    else:
+        # Offline bundles carry the source inventory in lieu of a Git index.
+        manifest = root / "BUILD_PROVENANCE.json"
+        if not manifest.is_file():
+            raise RuntimeError("Source inventory requires Git or BUILD_PROVENANCE.json")
+        allowed = set(json.loads(manifest.read_text())["artifacts"])
+    extra = actual - allowed
+    if extra:
+        raise RuntimeError(f"Unexpected source inputs: {sorted(extra)}")
+    yield from sorted(actual)
 
 
 def inventory_digest(records):

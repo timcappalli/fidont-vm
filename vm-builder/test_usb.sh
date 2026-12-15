@@ -13,8 +13,14 @@ USBIP_PID="$tmp/pid"
 echo usbip-vudc.0 > "$TARGET_UDC_FILE"
 usbip() {
   case "$1" in
-    port) cat "$tmp/ports" ;;
-    attach) [[ "$*" == "attach -r 127.0.0.1 -d usbip-vudc.0" ]] ;;
+    port)
+      if [[ -f "$tmp/delay" ]]; then
+        cat "$tmp/ports" | grep -v '127.0.0.1:3240/usbip-vudc.0'
+        [[ -f "$tmp/freeze" ]] || rm -f "$tmp/delay"
+      else
+        cat "$tmp/ports"
+      fi ;;
+    attach) [[ "$*" == "attach -r 127.0.0.1 -d usbip-vudc.0" ]]; touch "$tmp/delay" ;;
     detach) echo "$*" >> "$tmp/log" ;;
     *) exit 1 ;;
   esac
@@ -34,10 +40,26 @@ detach_vhci_loopback
 echo '00 usbip-vudc.0' > "$LOOPBACK_RECORD"
 detach_vhci_loopback
 [[ ! -e "$tmp/log" ]]
+touch "$tmp/delay"
 attach_loopback usbip-vudc.0
 detach_vhci_loopback
 detach_vhci_loopback
 [[ "$(cat "$tmp/log")" == 'detach -p 01' ]]
+(
+  echo '01 usbip-vudc.0' > "$LOOPBACK_RECORD"
+  loopback_port() { return 1; }
+  if detach_vhci_loopback 2>/dev/null; then exit 1; fi
+  [[ -s "$LOOPBACK_RECORD" ]]
+  loopback_port() { printf '01\n02\n'; }
+  if detach_vhci_loopback 2>/dev/null; then exit 1; fi
+  [[ -s "$LOOPBACK_RECORD" ]]
+  loopback_port() { :; }
+  detach_vhci_loopback
+  [[ ! -e "$LOOPBACK_RECORD" ]]
+  loopback_port() { echo 01; }
+  detach_vhci_loopback
+  [[ "$(wc -l < "$tmp/log")" -eq 1 ]]
+)
 echo "USB/IP ownership checks passed"
 
 GADGET_DIR="$tmp/gadget"
@@ -59,6 +81,7 @@ echo true > "$NEED_EXPORT_FILE"
 echo false > "$NEED_LOOPBACK_FILE"
 usbipd_is_running() { return 0; }
 [[ "$(recover_mode)" == usbip ]]
+touch "$tmp/delay"
 attach_loopback usbip-vudc.0
 [[ "$(recover_mode)" == virtualhere ]]
 echo "USB recovery checks passed"
@@ -67,3 +90,108 @@ unbind_udc
 [[ "$(recover_mode)" == stopped ]]
 unbind_udc
 echo "USB unbind checks passed"
+
+sleep() { :; }
+touch "$tmp/delay" "$tmp/freeze"
+if attach_loopback usbip-vudc.0 2>/dev/null; then exit 1; fi
+[[ -e "$LOOPBACK_RECORD.pending" ]]
+rm -f "$tmp/freeze" "$tmp/delay"
+detach_vhci_loopback
+[[ ! -e "$LOOPBACK_RECORD.pending" ]]
+[[ "$(wc -l < "$tmp/log")" -eq 3 ]]
+if attach_loopback usbip-vudc.0; then exit 1; fi
+
+sed -n '/^set_profile() {/,/^}/p' "$script" > "$tmp/profile-fn"
+source "$tmp/profile-fn"
+PROFILE_FILE="$tmp/profile"
+STATE_FILE="$tmp/missing-mode"
+start_mode() { echo "$1" > "$tmp/mode"; }
+echo dwc2 > "$GADGET_DIR/UDC"
+set_profile hid
+[[ "$(cat "$tmp/mode")" == gadget ]]
+: > "$GADGET_DIR/UDC"
+set_profile composite gadget
+[[ "$(cat "$tmp/mode")" == gadget ]]
+if set_profile hid 2>/dev/null; then exit 1; fi
+[[ "$(cat "$PROFILE_FILE")" == composite ]]
+
+sed -n '/^vh_unit() {/,/^usbip_stop() {/p' "$script" | sed '$d' > "$tmp/daemons"
+source "$tmp/daemons"
+VH_BIN=/example/vhusbd
+VH_CFG=/example/fidont.ini
+systemctl() {
+  case "$1" in
+    show)
+      if [[ "$2" == virtualhere-fidont.service && -e "$tmp/unit" ]]; then
+        echo "{ path=$VH_BIN ; argv[]=$VH_BIN -c $VH_CFG ; }"
+      else
+        echo "Unrelated service"
+      fi ;;
+    stop) echo "$2" >> "$tmp/stopped" ;;
+    *) exit 1 ;;
+  esac
+}
+vh_is_running() { return 1; }
+vh_stop
+[[ ! -e "$tmp/stopped" ]]
+touch "$tmp/unit"
+vh_stop
+[[ "$(cat "$tmp/stopped")" == virtualhere-fidont.service ]]
+usbipd_is_running() { return 1; }
+modprobe() { :; }
+pgrep() { return 0; }
+usbipd() { exit 1; }
+if usbip_start 2>/dev/null; then exit 1; fi
+echo "USB delayed enumeration, transport and service ownership checks passed"
+
+(
+  echo usbip-vudc.0 > "$LOOPBACK_RECORD.pending"
+  loopback_port() { return 1; }
+  if detach_vhci_loopback 2>/dev/null; then exit 1; fi
+  [[ -f "$LOOPBACK_RECORD.pending" ]]
+  loopback_port() { :; }
+  detach_vhci_loopback
+  detach_vhci_loopback
+  [[ ! -e "$LOOPBACK_RECORD.pending" ]]
+)
+(
+  sed -n '/^start_mode() {/,/^}/p' "$script" > "$tmp/start"
+  source "$tmp/start"
+  get_active_profile() { echo hid; }
+  ensure_configfs() { :; }
+  teardown_gadget() { :; }
+  vh_start() { :; }
+  modprobe() { :; }
+  find_virtual_udc() { echo usbip-vudc.0; }
+  create_gadget() { :; }
+  bind_udc_now() { :; }
+  profile_has_ccid() { return 1; }
+  start_mode virtualhere
+  [[ "$(cat "$NEED_LOOPBACK_FILE")" == true && "$(cat "$NEED_EXPORT_FILE")" == false ]]
+)
+echo "USB/IP stale pending and VirtualHere fallback checks passed"
+
+(
+  sed -n '/^power_cycle() {/,/^}/p' "$script" > "$tmp/cycle"
+  source "$tmp/cycle"
+  STATE_FILE="$tmp/absent"
+  echo usbip-vudc.0 > "$GADGET_DIR/UDC"
+  echo true > "$NEED_EXPORT_FILE"
+  echo false > "$NEED_LOOPBACK_FILE"
+  get_active_profile() { echo hid; }
+  profile_has_ccid() { return 1; }
+  profile_has_hid() { return 0; }
+  usbip_start() { :; }
+  usbipd_is_running() { return 0; }
+  attach_loopback() { exit 1; }
+  wait_for_hidg0() { return 1; }
+  if power_cycle; then exit 1; fi
+  [[ "$(cat "$STATE_FILE")" == usbip ]]
+  wait_for_hidg0() { :; }
+  bash() { [[ "$*" == "$0 verify-mode usbip hid" ]]; }
+  power_cycle
+  echo false > "$NEED_EXPORT_FILE"
+  if power_cycle 2>/dev/null; then exit 1; fi
+  [[ "$(cat "$GADGET_DIR/UDC")" == usbip-vudc.0 ]]
+)
+echo "Power-cycle recovery and readiness checks passed"

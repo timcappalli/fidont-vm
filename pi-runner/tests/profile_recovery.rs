@@ -66,6 +66,26 @@ fn offline_migration_and_verified_external_root() {
     )
     .unwrap();
     env.install_packed(&generated).unwrap();
+    {
+        use opensk::api::persist::AttestationId::Batch;
+        let bad = dir.join("bad.bin");
+        let output = dir.join("candidate.bin");
+        fs::copy(&migrated, &bad).unwrap();
+        let mut broken = open(bad.clone());
+        let mut batch = broken.get_attestation(Batch).unwrap().unwrap();
+        batch.wrapped_private_key[0] ^= 1;
+        broken.set_attestation(Batch, None).unwrap();
+        broken.set_attestation(Batch, Some(&batch)).unwrap();
+        assert_eq!(read_profile(&broken).name(), "unknown");
+        drop(broken);
+        let before = fs::read(&bad).unwrap();
+        let result = Command::new(tool).arg("--store").arg(&bad)
+            .args(["--prepare-deployment", "--out"]).arg(&output).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("do not match"));
+        assert!(!output.exists());
+        assert_eq!(fs::read(bad).unwrap(), before);
+    }
     env.remove(PACKED_PROFILE).unwrap();
     assert_eq!(read_profile(&env).name(), "unknown");
     drop(env);
@@ -103,7 +123,34 @@ fn offline_migration_and_verified_external_root() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(read_profile(&open(migrated)).name(), "external");
+    assert_eq!(read_profile(&open(migrated.clone())).name(), "external");
+    let mut env = open(migrated.clone());
+    let rsa = generate_packed_attestation(
+        PackedAttestationConfig { batch_key: BatchKeyAlg::P256, cert_sig: CertSigAlg::Rsa4096 },
+        &[0; 16],
+    ).unwrap();
+    env.install_packed(&rsa).unwrap();
+    env.remove(PACKED_PROFILE).unwrap();
+    drop(env);
+    pem(&rsa.root_cert_der);
+    let result = bind();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let reopened = dir.join("reopened.bin");
+    assert!(Command::new(tool).arg("--store").arg(&migrated)
+        .args(["--migrate-store", "--out"]).arg(&reopened).status().unwrap().success());
+    let mut env = open(reopened);
+    assert!(matches!(read_profile(&env), fidont_pi::attestation::BatchProfile::External(d) if d == rsa.root_cert_der));
+    use sha2::{Digest, Sha256};
+    use fidont_pi::attestation::{bind_external, PROFILE_TAIL};
+    assert!(env.find(PROFILE_TAIL).unwrap().is_none());
+    let hash = Sha256::digest(&rsa.leaf_cert_der);
+    let fixture = vec![9u8; 1500];
+    bind_external(&mut env, &hash, &fixture).unwrap();
+    assert!(matches!(read_profile(&env), fidont_pi::attestation::BatchProfile::External(d) if d == fixture));
+    env.insert(PROFILE_TAIL, &[8; 550]).unwrap();
+    assert_eq!(read_profile(&env).name(), "unknown");
+    env.remove(PROFILE_TAIL).unwrap();
+    assert_eq!(read_profile(&env).name(), "unknown");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -341,5 +388,21 @@ fn renewed_prompt_honors_decline_without_replaying_an_approval() {
             assert_eq!(c.poll_u2f(owner, [8; 32], true), Some(UpDecision::Decline));
             assert_eq!(c.poll_u2f(owner, [8; 32], true), None);
         }
+    }
+}
+
+#[test]
+fn conflicting_toggles_supersede_replacements() {
+    for scope in ["cred", "ps"] {
+        let c = ControlState::new(UpMode::Interactive, 0, false, PathBuf::new());
+        let list = c.set_disabled_algorithms(scope, vec![-7]).unwrap();
+        c.set_algorithm_enabled(scope, -7, false).unwrap();
+        assert_eq!(c.revision("algorithms", Some(list)).unwrap().1, "queued");
+        let toggle = c.set_algorithm_enabled(scope, -7, true).unwrap();
+        let (id, cred, ps) = c.take_algorithms((vec![], vec![])).unwrap();
+        assert!(cred.is_empty() && ps.is_empty());
+        c.finish_algorithms(id, true);
+        assert_eq!(c.revision("algorithms", Some(list)).unwrap().1, "superseded");
+        assert_eq!(c.revision("algorithms", Some(toggle)).unwrap().1, "committed");
     }
 }

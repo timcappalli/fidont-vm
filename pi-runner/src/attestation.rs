@@ -147,6 +147,60 @@ impl Default for PackedAttestationConfig {
 // 35 and 36 are algorithm lists. Reset preserves keys below 40.
 pub const PACKED_PROFILE: usize = 37;
 
+// Key 38 holds the image seal. Key 39 is the last reset-persistent Pi slot.
+pub const PROFILE_TAIL: usize = 39;
+const ROOTS: [&[u8]; 2] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/root0.der")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/root1.der")),
+];
+const PART: usize = 950;
+
+pub fn clear_profile(store: &mut impl Persist) -> opensk::ctap::status_code::CtapResult<()> {
+    store.remove(PROFILE_TAIL)?;
+    store.remove(PACKED_PROFILE)
+}
+
+/// Called on an unpublished copy only. Bind the profile to both the active
+/// certificate and the issuer. A missing or corrupt second record fails closed.
+pub fn bind_external(store: &mut impl Persist, cert_hash: &[u8], der: &[u8]) -> Result<(), String> {
+    if cert_hash.len() != 32 || der.is_empty() {
+        return Err("invalid issuer binding".into());
+    }
+    let mut record = cert_hash.to_vec();
+    record.extend_from_slice(b"ext1");
+    record.extend_from_slice(&Sha256::digest(der));
+    let data = if ROOTS.contains(&der) { &[][..] } else { der };
+    if data.len() > PART + 1023 {
+        return Err("external issuer exceeds the two Pi profile records (1973 bytes)".into());
+    }
+    record.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    let (first, tail) = data.split_at(data.len().min(PART));
+    record.extend_from_slice(first);
+    if tail.is_empty() {
+        store.remove(PROFILE_TAIL)
+    } else {
+        store.insert(PROFILE_TAIL, tail)
+    }.map_err(|e| format!("issuer continuation: {e:?}"))?;
+    store.insert(PACKED_PROFILE, &record).map_err(|e| format!("issuer profile: {e:?}"))
+}
+
+fn external_root(store: &impl Persist, data: &[u8]) -> Option<Vec<u8>> {
+    let (hash, rest) = data.split_at_checked(32)?;
+    let (size, first) = rest.split_at_checked(2)?;
+    let len = u16::from_le_bytes(size.try_into().ok()?) as usize;
+    if first.len() != len.min(PART) {
+        return None;
+    }
+    if len == 0 {
+        return ROOTS.iter().find(|r| &Sha256::digest(r)[..] == hash).map(|r| r.to_vec());
+    }
+    let mut der = first.to_vec();
+    if len > PART {
+        der.extend_from_slice(&store.find(PROFILE_TAIL).ok()??);
+    }
+    (der.len() == len && &Sha256::digest(&der)[..] == hash).then_some(der)
+}
+
 pub fn write_profile(
     store: &mut impl Persist,
     cfg: PackedAttestationConfig,
@@ -158,6 +212,7 @@ pub fn write_profile(
     bytes.extend_from_slice(
         format!("{}:{}", cfg.batch_key.as_str(), cfg.cert_sig.as_str()).as_bytes(),
     );
+    store.remove(PROFILE_TAIL)?;
     store.insert(PACKED_PROFILE, &bytes)
 }
 
@@ -181,6 +236,30 @@ impl BatchProfile {
     }
 }
 
+/// Validate raw packed material or the optional classical pair inside MTC.
+/// MTC-only images have no classical issuer to publish.
+pub fn checked_packed_leaf(batch: &Attestation) -> Result<Option<Vec<u8>>, String> {
+    if let Some(entries) = cbor_read(&batch.certificate).ok().and_then(|v| v.extract_map()) {
+        let field = |name: &str| entries.iter()
+            .find(|(k, _)| k.clone().extract_text_string().as_deref() == Some(name))
+            .map(|(_, v)| v.clone().extract_byte_string().ok_or("invalid classical field"))
+            .transpose();
+        match (field("cKey")?, field("cX5c")?) {
+            (Some(key), Some(leaf)) => {
+                validate_packed_pair(&key, &leaf)?;
+                Ok(Some(leaf))
+            }
+            (None, None) if opensk::ctap::mtc::ProvisionedMtcAttestation::from_bytes(
+                &batch.certificate
+            ).is_some() => Ok(None),
+            _ => Err("incomplete classical attestation".into()),
+        }
+    } else {
+        validate_packed_pair(&batch.wrapped_private_key, &batch.certificate)?;
+        Ok(Some(batch.certificate.clone()))
+    }
+}
+
 /// A format advertised by GetInfo does not establish which root is active.
 pub fn read_profile(store: &impl Persist) -> BatchProfile {
     let cert = match store.get_attestation(AttestationId::Batch) {
@@ -193,6 +272,10 @@ pub fn read_profile(store: &impl Persist) -> BatchProfile {
         let (digest, profile) = bytes.split_at_checked(32)?;
         if digest != &Sha256::digest(&cert.certificate)[..] {
             return None;
+        }
+        checked_packed_leaf(&cert).ok()??;
+        if let Some(data) = profile.strip_prefix(b"ext1") {
+            return external_root(store, data).map(BatchProfile::External);
         }
         if let Some(root) = profile.strip_prefix(b"der:") {
             return (!root.is_empty()).then(|| BatchProfile::External(root.to_vec()));
@@ -853,12 +936,59 @@ pub fn generate_packed_attestation(
     })
 }
 
+/// Compare the actual TBSCertificate subjectPublicKeyInfo, never an arbitrary
+/// matching byte sequence elsewhere in the certificate.
+pub fn validate_packed_pair(secret: &[u8], leaf: &[u8]) -> Result<(), String> {
+    use der::{AnyRef, Decode, Encode, Reader, SliceReader, Tag, Tagged};
+    use opensk::api::private_key::PrivateKey;
+    fn subject_key(leaf: &[u8]) -> der::Result<Vec<u8>> {
+        let cert = AnyRef::from_der(leaf)?;
+        cert.tag().assert_eq(Tag::Sequence)?;
+        let mut fields = SliceReader::new(cert.value())?;
+        let tbs: AnyRef = fields.decode()?;
+        tbs.tag().assert_eq(Tag::Sequence)?;
+        let mut body = SliceReader::new(tbs.value())?;
+        if matches!(Tag::peek(&body)?, Tag::ContextSpecific { .. }) {
+            body.decode::<AnyRef>()?;
+        }
+        // serial, signature, issuer, validity, subject
+        for tag in [Tag::Integer, Tag::Sequence, Tag::Sequence, Tag::Sequence, Tag::Sequence] {
+            body.decode::<AnyRef>()?.tag().assert_eq(tag)?;
+        }
+        body.decode::<AnyRef>()?.to_der()
+    }
+    let key = PrivateKey::<crate::env::PiEnv>::from_attestation_bytes(secret)
+        .ok_or("invalid packed key")?;
+    let public = key.get_pub_key().map_err(|_| "invalid packed public key")?;
+    let fields = Value::from(public).extract_map().ok_or("invalid COSE key")?;
+    let field = |label| fields.iter().find(|(k, _)| *k == Value::integer(label))
+        .and_then(|(_, v)| v.clone().extract_byte_string()).ok_or("missing public key bytes");
+    let expected = match key.signature_algorithm() as i64 {
+        alg @ (-7 | -35 | -36) => {
+            let oid: &[u64] = match alg {
+                -7 => &[1, 2, 840, 10045, 3, 1, 7],
+                -35 => &[1, 3, 132, 0, 34],
+                _ => &[1, 3, 132, 0, 35],
+            };
+            spki_ec(oid, &[vec![4], field(-2)?, field(-3)?].concat())
+        }
+        alg @ (-48 | -49 | -50) => spki_mldsa(
+            &[2, 16, 840, 1, 101, 3, 4, 3, (-alg - 31) as u64], &field(-1)?),
+        _ => return Err("unsupported packed key".into()),
+    };
+    if subject_key(leaf).map_err(|_| "invalid packed certificate")? != expected {
+        return Err("packed certificate and key do not match".into());
+    }
+    Ok(())
+}
+
 /// Applies the generated packed attestation (`cKey` + `cX5c`) into `AttestationId::Batch`
 /// in OpenSK's persistent store, preserving any PQ MTC attestation fields intact.
 pub fn apply_packed_attestation_to_persist<P: Persist>(
     persist: &mut P,
     generated: &GeneratedPackedAttestation,
 ) -> Result<(), String> {
+    validate_packed_pair(&generated.ckey_bytes, &generated.leaf_cert_der)?;
     let existing = persist
         .get_attestation(AttestationId::Batch)
         .map_err(|e| format!("Failed to read Batch attestation: {e:?}"))?;
@@ -981,6 +1111,10 @@ mod tests {
                     generated.leaf_cert_der.windows(16).any(|w| w == aaguid),
                     "leaf cert must embed AAGUID for ({b:?}, {s:?})"
                 );
+                validate_packed_pair(&generated.ckey_bytes, &generated.leaf_cert_der).unwrap();
+                let mut wrong = generated.ckey_bytes.clone();
+                *wrong.last_mut().unwrap() ^= 1;
+                assert!(validate_packed_pair(&wrong, &generated.leaf_cert_der).is_err());
                 // Verify OpenSK can parse the generated cKey directly
                 let pk = opensk::api::private_key::PrivateKey::<opensk::env::test::TestEnv>::from_attestation_bytes(
                     &generated.ckey_bytes,

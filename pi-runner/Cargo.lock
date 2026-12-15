@@ -286,6 +286,7 @@ dependencies = [
  "cbc",
  "cmac",
  "crypto-bigint",
+ "der",
  "hkdf 0.12.4",
  "libc",
  "ml-dsa",

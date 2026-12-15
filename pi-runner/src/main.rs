@@ -247,7 +247,14 @@ fn persist_pending_algorithms(
     let res = ctap
         .env()
         .update_algorithms(Some(&cred), Some(&ps))
-        .map_err(|e| format!("Failed to persist algorithm configuration: {e:?}"));
+        .map_err(|e| format!("Failed to persist algorithm configuration: {e:?}"))
+        .and_then(|_| {
+            if ctap.env().read_persisted_algorithms() == (cred, ps) {
+                Ok(())
+            } else {
+                Err("Algorithm configuration readback mismatch".into())
+            }
+        });
 
     match &res {
         Ok(()) => control.publish_authenticator(ctap, None),

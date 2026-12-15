@@ -14,6 +14,7 @@ use wasefire_store::{BufferOptions, BufferStorage, Storage, StorageIndex, Store}
 const PAGE_SIZE: usize = 0x1000;
 
 struct OfflineStore {
+    source_sha256: String,
     store: Store<BufferStorage>,
 }
 
@@ -28,6 +29,8 @@ impl OfflineStore {
                 2 * PAGE_SIZE
             ));
         }
+        use sha2::{Digest, Sha256};
+        let source_sha256 = format!("{:x}", Sha256::digest(&data));
         let opts = BufferOptions {
             word_size: 4,
             page_size: PAGE_SIZE,
@@ -41,7 +44,7 @@ impl OfflineStore {
         if store.storage().num_pages() >= 16 {
             fidont_pi::env::validate_image(&store).map_err(|e| e.to_string())?;
         }
-        Ok(Self { store })
+        Ok(Self { store, source_sha256 })
     }
 
     fn save(&self, out_path: &Path, migrate: bool) -> Result<(), String> {
@@ -138,18 +141,8 @@ fn verify_root(store: &OfflineStore, path: &Path) -> Result<(Vec<u8>, Vec<u8>), 
         .map_err(|e| format!("{e:?}"))?
         .ok_or("missing batch")?;
     let cert = &batch.certificate;
-    let leaf = if let Some(entries) = cbor_read(cert).ok().and_then(|v| v.extract_map()) {
-        entries
-            .into_iter()
-            .find_map(|(k, v)| {
-                (k.extract_text_string().as_deref() == Some("cX5c"))
-                    .then(|| v.extract_byte_string())
-                    .flatten()
-            })
-            .ok_or("missing cX5c")?
-    } else {
-        cert.clone()
-    };
+    let leaf = fidont_pi::attestation::checked_packed_leaf(&batch)?
+        .ok_or("no packed certificate")?;
     let pem = fs::read_to_string(path).map_err(|e| e.to_string())?;
     if pem.matches("-----BEGIN").count() != 1 || !pem.contains("-----BEGIN CERTIFICATE-----") {
         return Err("expected one PEM root".into());
@@ -195,12 +188,39 @@ fn verify_root(store: &OfflineStore, path: &Path) -> Result<(Vec<u8>, Vec<u8>), 
 }
 
 fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
-    let (mut value, der) = verify_root(store, path)?;
-    value.extend_from_slice(b"der:");
-    value.extend_from_slice(&der);
-    store
-        .insert(fidont_pi::attestation::PACKED_PROFILE, &value)
-        .map_err(|e| format!("{e:?}"))
+    let (cert_hash, der) = verify_root(store, path)?;
+    fidont_pi::attestation::bind_external(store, &cert_hash, &der)
+}
+
+// Output only public inclusion evidence. Derive the COSE key from the actual
+// provisioned key rather than copying the public key out of the statement.
+fn vm_mtc(store: &OfflineStore) -> Result<(), String> {
+    use fidont_pi::{env::PiEnv, metadata::base64_encode};
+    use opensk::api::private_key::PrivateKey;
+    use opensk::ctap::mtc::{MtcProof, ProvisionedMtcAttestation, compute_mtc_root_hash};
+    let aaguid = store.aaguid().map_err(|e| format!("{e:?}"))?;
+    let guid: String = aaguid.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = &store.source_sha256;
+    for (role, id) in [("batch", AttestationId::Batch), ("enterprise", AttestationId::Enterprise)] {
+        let Some(att) = store.get_attestation(id).map_err(|e| format!("{e:?}"))? else {
+            if role == "enterprise" { continue; }
+            return Err("missing batch attestation".into());
+        };
+        let mtc = ProvisionedMtcAttestation::from_bytes(&att.certificate)
+            .ok_or_else(|| format!("missing {role} MTC descriptor"))?;
+        let key = PrivateKey::<PiEnv>::from_attestation_bytes(&att.wrapped_private_key)
+            .ok_or("invalid MTC key")?;
+        let mut public = Vec::new();
+        cbor_write(Value::from(key.get_pub_key().map_err(|e| format!("{e:?}"))?), &mut public)
+            .map_err(|e| format!("{e:?}"))?;
+        let cert = mtc.cert;
+        let proof = MtcProof::from_tls_bytes(&cert.mtc_proof).ok_or("missing MTC inclusion proof")?;
+        let root = compute_mtc_root_hash::<opensk::env::Sha<PiEnv>>(&cert, &public, &aaguid)
+            .ok_or("invalid MTC inclusion proof")?;
+        println!("{role} {guid} {digest} {} {} {} {} {} {}", base64_encode(&cert.ca_id), cert.serial,
+            proof.start, proof.end, base64_encode(&root), base64_encode(&public));
+    }
+    Ok(())
 }
 
 const IDENTITY: &str = concat!(
@@ -227,22 +247,35 @@ fn main() {
         );
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("--metadata") {
+    if std::env::args().nth(1).as_deref() == Some("--vm-mtc") {
+        let path = std::env::args_os().nth(2).expect("--vm-mtc STORE");
+        let image = OfflineStore::open(Path::new(&path)).expect("cannot read VM store");
+        vm_mtc(&image).unwrap_or_else(|e| {
+            eprintln!("Invalid VM MTC attestation: {e}");
+            std::process::exit(1);
+        });
+        return;
+    }
+    let bound = std::env::args().nth(1).as_deref() == Some("--vm-metadata");
+    if bound || std::env::args().nth(1).as_deref() == Some("--metadata") {
         let path = std::env::args_os().nth(2).expect("--metadata STORE");
         let image = OfflineStore::open(Path::new(&path)).expect("cannot read VM store");
         assert!(image.store.storage().num_pages() >= 16, "VM store required");
         let issuer = std::env::args_os().nth(3).map(|flag| {
+            assert!(!bound, "VM evidence requires the persisted issuer");
             assert_eq!(flag, "--root-pem");
             let root = std::env::args_os().nth(4).expect("--root-pem PATH");
             verify_root(&image, Path::new(&root))
                 .expect("VM packed root mismatch")
                 .1
         });
-        println!(
-            "{}",
-            fidont_pi::env::PiEnv::offline_metadata(image.store, issuer)
-                .expect("cannot generate VM metadata")
-        );
+        let statement = fidont_pi::env::PiEnv::offline_metadata(image.store, issuer)
+            .expect("cannot generate VM metadata");
+        if bound {
+            println!(r#"{{"store_sha256":"{}","statement":{statement}}}"#, image.source_sha256);
+        } else {
+            println!("{statement}");
+        }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--initialize-scp") {
@@ -322,6 +355,8 @@ fn main() {
     if let (Some(ckey_p), Some(cx5c_p)) = (ckey_cbor_path, cx5c_der_path) {
         let ckey_bytes = fs::read(&ckey_p).expect("Failed to read --classical-key-cbor");
         let cx5c_bytes = fs::read(&cx5c_p).expect("Failed to read --classical-cert-der");
+        fidont_pi::attestation::validate_packed_pair(&ckey_bytes, &cx5c_bytes)
+            .unwrap_or_else(|err| { eprintln!("Invalid classical pair: {err}"); std::process::exit(1) });
         let current_batch = batch.expect("Store has no Batch attestation to update!");
 
         let decoded = cbor_read(&current_batch.certificate)
@@ -362,8 +397,7 @@ fn main() {
         // Never let an existing Pi sidecar describe a replacement key/certificate.
         // Nordic images have a separate layout and must not receive Pi profile keys.
         if pages >= 16 && current_batch.certificate != updated_att.certificate {
-            store
-                .remove(fidont_pi::attestation::PACKED_PROFILE)
+            fidont_pi::attestation::clear_profile(&mut store)
                 .expect("Failed to invalidate old Pi attestation profile");
         }
         let verify_batch = store
@@ -377,9 +411,20 @@ fn main() {
     }
     if let Some(root) = issuer {
         assert!(pages >= 16, "Pi profile requires a Pi store");
-        bind_root(&mut store, &root).expect("could not bind external root");
+        bind_root(&mut store, &root).unwrap_or_else(|e| {
+            eprintln!("Could not bind external root: {e}");
+            std::process::exit(1);
+        });
     }
     if migrate {
+        if let Some(batch) = store.get_attestation(AttestationId::Batch)
+            .expect("cannot read batch attestation")
+        {
+            fidont_pi::attestation::checked_packed_leaf(&batch).unwrap_or_else(|err| {
+                eprintln!("Invalid batch attestation: {err}");
+                std::process::exit(1);
+            });
+        }
         assert!(
             pages >= 16 && store_out.is_some(),
             "migration requires a Pi store and --out"

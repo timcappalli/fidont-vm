@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -11,7 +12,10 @@ import tempfile
 
 STORE = "var/lib/fidont/store.bin"
 SCP = "var/lib/fidont/scp_keys.bin"
-STATE = (STORE, SCP, "var/lib/fidont/packed_attestation.json",
+VH = "etc/systemd/system/virtualhere-fidont.service"
+GADGET = "etc/systemd/system/fidont-usb-gadget.service"
+UNITS = (VH, GADGET)
+STATE = (*UNITS, STORE, SCP, "var/lib/fidont/packed_attestation.json",
          "etc/default/fidont-pi", "etc/systemd/system/fidont-pi.service")
 BIN = ("fidont-pi", "fidont-provision-store", "fidont-usb-gadget.sh")
 FILES = STATE + tuple("usr/local/bin/" + name for name in BIN)
@@ -73,12 +77,81 @@ def snapshot(root, backup, previous, candidate):
     for name in FILES:
         if digest(backup / name) != records[name]["sha256"]:
             raise ValueError(f"snapshot verification failed for {name}")
-    plan = {"format": 3, "previous": previous, "candidate": candidate, "files": records}
+    plan = {"format": 4, "previous": previous, "candidate": candidate, "files": records}
     return plan
+
+
+def updated_unit(path):
+    # Keep distro/architecture-specific paths, environment and local settings.
+    lines = iter(path.read_text().splitlines(keepends=True))
+    output = []
+    section = ""
+    for first in lines:
+        raw = [first]
+        logical = first.strip()
+        if not logical.startswith(("#", ";")):
+            while logical.endswith("\\"):
+                for line in lines:
+                    raw.append(line)
+                    if not line.lstrip().startswith(("#", ";")):
+                        logical = logical[:-1] + " " + line.strip()
+                        break
+                else:
+                    raise ValueError("Unterminated systemd continuation")
+            if logical.startswith("["):
+                section = logical
+            match = re.fullmatch(r"After\s*=\s*(.*)", logical)
+            if section == "[Unit]" and match:
+                deps = match[1].split()
+                keep = [dep for dep in deps if dep != "fidont-usb-gadget.service"]
+                if len(keep) != len(deps):
+                    output.extend(line for line in raw if line.lstrip().startswith(("#", ";")))
+                    if keep:
+                        output.append("After=" + " ".join(keep) + "\n")
+                    continue
+        output.extend(raw)
+    return "".join(output).encode()
+
+
+def verify_guest_units(root):
+    # Resolve dependencies and drop-ins against the mounted guest, never
+    # execute its generators or assume the optional VirtualHere unit exists.
+    names = ["fidont-pi.service"]
+    for name in ("fidont-usb-gadget.service", "virtualhere-fidont.service", "virtualhere.service"):
+        if any((root / directory / name).is_file() for directory in
+               ("etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system")):
+            names.append(name)
+    result = subprocess.run(["systemd-analyze", "verify", "--root=" + str(root),
+                             "--generators=no", "--man=no", *names],
+                            env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True)
+    if result.returncode or "ordering cycle" in result.stderr.lower():
+        raise ValueError("Guest systemd verification failed: " + result.stderr)
+
+
+def stage_units(backup, plan):
+    if plan["files"][VH]["sha256"]:
+        staged = backup / "candidate.service"
+        with staged.open("xb") as stream:
+            stream.write(updated_unit(backup / VH))
+            stream.flush()
+            os.fsync(stream.fileno())
+        plan["unit"] = digest(staged)
+
+
+def guest_units(root):
+    path = root.resolve() / VH
+    if path.parent.resolve() != path.parent or path.is_symlink():
+        raise ValueError("unexpected guest unit path")
+    if digest(path):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "candidate.service"
+            staged.write_bytes(updated_unit(path))
+            replace(staged, path, stat.S_IMODE(path.stat().st_mode), digest(staged))
 
 
 def prepare(root, backup, previous, candidate, tool, runner, gadget):
     plan = snapshot(root, backup, previous, candidate)
+    stage_units(backup, plan)
     staged = backup / "executables"
     staged.mkdir(mode=0o700)
     plan["executables"] = {}
@@ -114,17 +187,24 @@ def prepare(root, backup, previous, candidate, tool, runner, gadget):
 def apply(root, backup, rollback):
     plan = json.loads((backup / "plan.json").read_text())
     records = plan["files"]
-    if (plan["format"] != 3 or set(records) != set(FILES)
+    files = tuple(n for n in FILES if n not in UNITS) if plan["format"] == 3 else FILES
+    if (plan["format"] not in (3, 4) or set(records) != set(files)
             or set(plan["executables"]) != set(FILES) - set(STATE)):
         raise ValueError("unsupported recovery journal")
     candidates = dict(plan["executables"])
+    if plan.get("unit"):
+        if plan["format"] != 4 or not records[VH]["sha256"]:
+            raise ValueError("unexpected service migration")
+        candidates[VH] = plan["unit"]
+        if not rollback and digest(backup / "candidate.service") != candidates[VH]:
+            raise ValueError("damaged staged service")
     if plan.get("migration"):
         candidates[STORE] = plan["migration"]
     if plan.get("initial_scp"):
         if records[SCP]["sha256"] is not None:
             raise ValueError("cannot replace an existing SCP identity")
         candidates[SCP] = plan["initial_scp"]
-    for name in FILES:
+    for name in files:
         original = records[name]["sha256"]
         if digest(backup / name) != original:
             raise ValueError(f"damaged backup for {name}")
@@ -148,10 +228,12 @@ def apply(root, backup, rollback):
             replace(backup / "candidate.scp", root / SCP, 0o600, candidates[SCP])
         if plan.get("migration"):
             replace(backup / "candidate.bin", root / STORE, 0o600, plan["migration"])
+        if VH in candidates:
+            replace(backup / "candidate.service", root / VH, records[VH]["mode"], candidates[VH])
         for name, sha in plan["executables"].items():
             replace(backup / "executables" / Path(name).name, root / name, 0o755, sha)
         return
-    for name in FILES:
+    for name in files:
         dst, rec = root / name, records[name]
         if digest(dst) == rec["sha256"]:
             continue
@@ -159,18 +241,31 @@ def apply(root, backup, rollback):
             dst.unlink()
             sync_dir(dst.parent)
         else:
-            replace(backup / name, dst, rec["mode"] if name not in STATE else 0o600, rec["sha256"])
+            replace(backup / name, dst, rec["mode"] if name not in STATE or name in UNITS else 0o600, rec["sha256"])
     print("Restored", plan["previous"], "from", backup)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     action, directory, *args = sys.argv[1:]
+    if action == "guest-units":
+        root = Path(directory).resolve()
+        if root == Path("/") or not root.is_mount():
+            raise SystemExit("expected mounted guest root")
+        guest_units(root)
+        verify_guest_units(root)
+        sys.exit(0)
     if subprocess.run(["systemctl", "is-active", "--quiet", "fidont-pi"]).returncode != 3:
         raise SystemExit("Stop fidont-pi before updating or recovering state")
     if action == "prepare":
         prepare(Path("/"), Path(directory), *args)
     elif action in ("migrate", "recover"):
         apply(Path("/"), Path(directory), action == "recover")
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        if action == "migrate" and Path("/", VH).exists():
+            deps = subprocess.check_output(["systemctl", "show", "-p", "After", "--value",
+                                            "virtualhere-fidont.service"], text=True).split()
+            if "fidont-usb-gadget.service" in deps:
+                raise SystemExit("VirtualHere still ordered after gadget")
     else:
         raise SystemExit("expected prepare, migrate or recover")

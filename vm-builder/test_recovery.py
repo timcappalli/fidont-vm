@@ -45,6 +45,42 @@ class Recovery(unittest.TestCase):
             for name in state.FILES:
                 self.assertEqual((self.root / name).read_bytes(), name.encode())
 
+    def test_unit_migration(self):
+        unit = self.root / state.VH
+        old = "[Unit]\nAfter=network-online.target fidont-usb-gadget.service\n[Service]\nExecStart=/custom\n"
+        unit.write_text(old)
+        backup = self.root / "units"
+        plan = state.snapshot(self.root, backup, "old", "new")
+        self.stage(plan, backup, b"new")
+        state.stage_units(backup, plan)
+        (backup / "plan.json").write_text(json.dumps(plan))
+        state.apply(self.root, backup, False)
+        self.assertEqual(unit.read_text(), old.replace(" fidont-usb-gadget.service", ""))
+        state.apply(self.root, backup, True)
+        self.assertEqual(unit.read_text(), old)
+        state.guest_units(self.root)
+        self.assertNotIn("fidont-usb-gadget.service", unit.read_text())
+
+    def test_repeated_and_continued_ordering(self):
+        unit = self.root / state.VH
+        unit.write_text("[Unit]\n After = local-fs.target \\\n"
+                        "# comment\n fidont-usb-gadget.service network.target\n"
+                        "After= fidont-usb-gadget.service fidont-usb-gadget.service\n"
+                        "After=other.service\n[Service]\nExecStart=/custom\n")
+        state.guest_units(self.root)
+        self.assertEqual(unit.read_text(), "[Unit]\n# comment\nAfter=local-fs.target network.target\n"
+                         "After=other.service\n[Service]\nExecStart=/custom\n")
+        self.assertEqual(state.updated_unit(unit), unit.read_bytes())
+
+    def test_guest_cycle_diagnostics(self):
+        from unittest.mock import patch
+        with patch.object(state.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stderr = "Found ordering cycle on fidont-usb-gadget.service"
+            with self.assertRaisesRegex(ValueError, "ordering cycle"):
+                state.verify_guest_units(self.root)
+            self.assertIn("--root=" + str(self.root), run.call_args.args[0])
+
     def test_missing_config(self):
         config = self.root / "etc/default/fidont-pi"
         config.unlink()

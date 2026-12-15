@@ -1,6 +1,6 @@
 [Unit]
 Description=VirtualHere USB Server for FIDOn't (18d1:0239)
-After=network-online.target fidont-usb-gadget.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]

@@ -294,6 +294,8 @@ pub struct ControlState {
     persist_algorithms_fn: Mutex<Option<PersistAlgorithmsFn>>,
     logs: Mutex<LogRing>,
     boot_instant: Instant,
+    daemon_status: Mutex<Option<String>>,
+    primary_ip: Mutex<String>,
     gadget_script: PathBuf,
     touchly: Mutex<Arc<TouchlyManager>>,
 }
@@ -329,6 +331,8 @@ impl ControlState {
             persist_algorithms_fn: Mutex::new(None),
             logs: Mutex::new(LogRing::default()),
             boot_instant: Instant::now(),
+            daemon_status: Mutex::new(None),
+            primary_ip: Mutex::new("127.0.0.1".into()),
             gadget_script,
             touchly: Mutex::new(touchly_mgr),
         }
@@ -402,12 +406,17 @@ impl ControlState {
         {
             return Ok(*id);
         }
+        // A list/preset revision promises every field in its scope. Retain
+        // it only if the toggle agrees with that exact replacement.
+        let conflicts = field.is_some_and(|alg| {
+            patch.replace.as_ref().is_some_and(|list| list.contains(&alg) == patch.toggles[&alg])
+        });
         queue.pending.get_or_insert_with(Default::default)[scope] = patch;
         let AlgorithmQueue {
             fields, revisions, ..
         } = &mut *queue;
         fields.retain(|&(s, key), old| {
-            if s == scope && (field.is_none() || field == key) {
+            if s == scope && (field.is_none() || field == key || (key.is_none() && conflicts)) {
                 revisions.outcomes.insert(*old, "superseded");
                 false
             } else {
@@ -983,6 +992,49 @@ impl ControlState {
         self.push_log(format!("[event] {msg}"));
     }
 
+    // Run only in the sampler. A hung USB/IP utility must never hold up
+    // the HTTP thread or leave descendants holding the output pipe.
+    fn probe_daemons(&self, timeout: Duration) -> std::io::Result<String> {
+        let mut command = Command::new(&self.gadget_script);
+        command.arg("daemon-status");
+        Self::sample_command(command, timeout)
+    }
+
+    fn sample_command(mut command: Command, timeout: Duration) -> std::io::Result<String> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::{net::UnixStream, process::CommandExt};
+        use std::process::Stdio;
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(writer))
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Command retains the parent's writer for reuse until dropped.
+        // Close it now so a successful child exit delivers EOF.
+        drop(command);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(std::io::Error::other("status probe failed"));
+                }
+                let mut lines = String::new();
+                reader.take(1024).read_to_string(&mut lines)?;
+                return Ok(lines);
+            }
+            if Instant::now() >= deadline {
+                // SAFETY: the unreaped child leads its own process group.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                child.wait()?;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn run_gadget_subcmd(&self, subcmd: &str) -> Result<String, String> {
         let output = Command::new(&self.gadget_script)
             .arg(subcmd)
@@ -1033,10 +1085,7 @@ impl ControlState {
         Ok(guard)
     }
 
-    pub fn switch_usb_mode(&self, mode: &str) -> Result<String, String> {
-        if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
-            return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
-        }
+    fn current_usb_mode(&self) -> Result<String, String> {
         let previous = match fs::read_to_string("/run/fidont-usb-mode") {
             Ok(mode) => mode,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1044,6 +1093,14 @@ impl ControlState {
             }
             Err(e) => return Err(format!("Cannot read current USB mode: {e}")),
         };
+        Ok(previous.trim().to_string())
+    }
+
+    pub fn switch_usb_mode(&self, mode: &str) -> Result<String, String> {
+        if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
+            return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
+        }
+        let previous = self.current_usb_mode()?;
         let previous = match previous.trim() {
             "stopped" => "stop",
             m => m,
@@ -1114,6 +1171,11 @@ impl ControlState {
         if !matches!(profile, "composite" | "ccid" | "hid") {
             return Err("profile must be 'composite', 'ccid', or 'hid'".to_string());
         }
+        // Capture once, before unbinding. Rollback must use this transport too.
+        let mode = self.current_usb_mode()?;
+        if !matches!(mode.as_str(), "gadget" | "virtualhere" | "usbip") {
+            return Err("Select an active USB transport before changing profile".into());
+        }
         let previous = fs::read_to_string("/run/fidont-usb-profile")
             .map_err(|e| format!("Cannot read current USB profile: {e}"))?;
         let result = profile_transaction(
@@ -1125,7 +1187,7 @@ impl ControlState {
                 let output = {
                     let _guard = self.pause_ccid_for_gadget_reconfig()?;
                     Command::new(&self.gadget_script)
-                        .args(["set-profile", target])
+                        .args(["set-profile", target, &mode])
                         .output()
                         .map_err(|e| e.to_string())?
                 };
@@ -1138,7 +1200,7 @@ impl ControlState {
                 // FunctionFS descriptors can only be supplied once the guard drops.
                 for _ in 0..40 {
                     if Command::new(&self.gadget_script)
-                        .args(["verify-profile", target])
+                        .args(["verify-mode", &mode, target])
                         .output()
                         .map_err(|e| e.to_string())?
                         .status
@@ -1262,7 +1324,7 @@ impl ControlState {
         let hostname = fs::read_to_string("/etc/hostname")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "fidont".to_string());
-        let ip_addr = detect_primary_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+        let ip_addr = self.primary_ip.lock().unwrap().clone();
         let usb_mode = fs::read_to_string("/run/fidont-usb-mode")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
@@ -1273,8 +1335,12 @@ impl ControlState {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "none".to_string());
         let gadget_capable = detect_hardware_gadget_capable();
-        let (vh_running, usbipd_running) = detect_daemons_running();
-        let vhci_loopback = detect_vhci_attached();
+        let cached = self.daemon_status.lock().unwrap().clone();
+        let known = cached.is_some();
+        let daemons = cached.unwrap_or_default();
+        let vh_running = daemons.lines().any(|s| s == "virtualhere");
+        let usbipd_running = daemons.lines().any(|s| s == "usbip");
+        let vhci_loopback = daemons.lines().any(|s| s == "loopback");
         let state = self.committed_state();
         let packed_att_json = Self::profile_json(&state);
         let snap = state.snapshot;
@@ -1285,7 +1351,7 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
             *self.factory_reset.lock().unwrap(),
@@ -1297,6 +1363,7 @@ impl ControlState {
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
+            known,
             vh_running,
             usbipd_running,
             vhci_loopback,
@@ -1450,50 +1517,6 @@ fn preview_sign_alg_meta(alg: i64) -> (&'static str, &'static str) {
     }
 }
 
-fn detect_daemons_running() -> (bool, bool) {
-    let mut vh = false;
-    let mut usbipd = false;
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if !s.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                let c = comm.trim();
-                if c.starts_with("vhusbd") {
-                    vh = true;
-                } else if c.starts_with("usbipd") {
-                    usbipd = true;
-                }
-                if vh && usbipd {
-                    break;
-                }
-            }
-        }
-    }
-    (vh, usbipd)
-}
-
-fn detect_vhci_attached() -> bool {
-    for candidate in [
-        "/sys/devices/platform/vhci_hcd.0/status",
-        "/sys/devices/platform/vhci_hcd/status",
-    ] {
-        if let Ok(txt) = fs::read_to_string(candidate) {
-            // Port status 0006 = VDEV_ST_USED (attached)
-            for line in txt.lines().skip(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 3 && cols[2] != "0004" && cols[2] != "0000" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn detect_hardware_gadget_capable() -> bool {
     if let Ok(entries) = fs::read_dir("/sys/class/udc") {
         for e in entries.flatten() {
@@ -1518,20 +1541,16 @@ fn detect_hardware_gadget_capable() -> bool {
 }
 
 fn detect_primary_ipv4() -> Option<String> {
-    if let Ok(out) = Command::new("ip").args(["-4", "-o", "addr", "show", "scope", "global"]).output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                if let Some(pos) = line.find("inet ") {
-                    let rest = &line[pos + 5..];
-                    if let Some(cidr) = rest.split_whitespace().next() {
-                        if let Some(ip) = cidr.split('/').next() {
-                            if !ip.starts_with("127.") {
-                                return Some(ip.to_string());
-                            }
-                        }
-                    }
-                }
+    let mut command = Command::new("ip");
+    command.args(["-4", "-o", "addr", "show", "scope", "global"]);
+    if let Ok(text) = ControlState::sample_command(command, Duration::from_millis(500)) {
+        for line in text.lines() {
+            if let Some(ip) = line.split_once("inet ")
+                .and_then(|(_, address)| address.split_once('/'))
+                .and_then(|(ip, _)| ip.parse::<std::net::Ipv4Addr>().ok())
+                && !ip.is_loopback()
+            {
+                return Some(ip.to_string());
             }
         }
     }
@@ -1634,6 +1653,20 @@ pub fn spawn_http_server(
 ) -> std::io::Result<thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&bind_addr)?;
     listener.set_nonblocking(true)?;
+    let sampler = Arc::downgrade(&control);
+    thread::Builder::new().name("daemon-status".into()).spawn(move || {
+        while let Some(state) = sampler.upgrade() {
+            if state.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            let ip = detect_primary_ipv4().unwrap_or_else(|| "127.0.0.1".into());
+            *state.primary_ip.lock().unwrap() = ip;
+            let result = state.probe_daemons(Duration::from_secs(2)).ok();
+            *state.daemon_status.lock().unwrap() = result;
+            drop(state);
+            thread::sleep(Duration::from_secs(1));
+        }
+    })?;
     control.push_log(format!("[http] Dashboard & CTAP console listening on http://{bind_addr}/"));
 
     Ok(thread::spawn(move || {
@@ -2594,11 +2627,11 @@ async function pollStatus() {
 
     document.getElementById('usbVh').textContent = 'VirtualHere (:7575)';
     const vhPill = document.getElementById('vhPill');
-    vhPill.textContent = s.vh_running ? 'RUNNING :7575' : 'STOPPED';
+    vhPill.textContent = !s.daemon_status_known ? 'UNKNOWN' : s.vh_running ? 'RUNNING :7575' : 'STOPPED';
     vhPill.className = 'pill ' + (s.vh_running ? 'on' : 'off');
 
     const usbipPill = document.getElementById('usbipPill');
-    usbipPill.textContent = s.usbipd_running
+    usbipPill.textContent = !s.daemon_status_known ? 'UNKNOWN' : s.usbipd_running
       ? (s.vhci_loopback ? 'LOOPBACK :3240' : 'EXPORTING :3240')
       : 'STOPPED';
     usbipPill.className = 'pill ' + (s.usbipd_running ? 'on' : 'off');
@@ -3006,6 +3039,35 @@ mod build_info_tests {
             state.revision("attestation", None),
             Some((next, "committed"))
         );
+    }
+
+    #[test]
+    fn successful_probes_deliver_output_and_eof() {
+        for expected in ["", "virtualhere\nusbip\n"] {
+            let mut command = Command::new("printf");
+            command.arg("%s").arg(expected);
+            assert_eq!(ControlState::sample_command(command, Duration::from_secs(2)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn daemon_probe_is_bounded_and_status_uses_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fidont-probe-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("probe");
+        fs::write(&path, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = ControlState::new(UpMode::Interactive, 0, false, path);
+        let start = Instant::now();
+        assert_eq!(state.probe_daemons(Duration::from_millis(100)).unwrap_err().kind(),
+                   std::io::ErrorKind::TimedOut);
+        *state.primary_ip.lock().unwrap() = "192.0.2.17".into();
+        assert!(state.status_json().contains("192.0.2.17"));
+        *state.daemon_status.lock().unwrap() = Some("virtualhere".into());
+        assert!(state.status_json().contains(r#""vh_running":true"#));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

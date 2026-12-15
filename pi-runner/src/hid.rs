@@ -129,7 +129,15 @@ fn open_nonblock(path: &Path) -> io::Result<File> {
 
 impl HidTransport for LinuxHidGadget {
     fn is_connected(&self) -> bool {
-        self.file.is_some()
+        use std::os::unix::fs::MetadataExt;
+        // A fast profile switch can recreate /dev/hidg0 between polls.
+        // The old fd can still poll successfully even after it is unlinked.
+        let Some(opened) = self.file.as_ref().and_then(|file| file.metadata().ok()) else {
+            return false;
+        };
+        opened.nlink() != 0 && self.path.metadata().is_ok_and(|current| {
+            (current.dev(), current.ino()) == (opened.dev(), opened.ino())
+        })
     }
 
     fn reconnect(&mut self) -> io::Result<()> {
@@ -253,6 +261,24 @@ mod tests {
     use super::*;
     use std::sync::{atomic::AtomicBool, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn replaced_node_requires_reconnect_even_when_fd_is_open() {
+        let dir = std::env::temp_dir().join(format!("fidont-hid-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let node = dir.join("hidg0");
+        File::create(&node).unwrap();
+        let mut hid = LinuxHidGadget::open(&node).unwrap();
+        assert!(hid.is_connected());
+        std::fs::rename(&node, dir.join("old")).unwrap();
+        File::create(&node).unwrap();
+        assert!(!hid.is_connected());
+        hid.reconnect().unwrap();
+        assert!(hid.is_connected());
+        std::fs::remove_file(&node).unwrap();
+        assert!(!hid.is_connected());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     struct Capture(mpsc::Sender<[u8; 64]>);
 

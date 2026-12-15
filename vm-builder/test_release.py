@@ -103,6 +103,41 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Cannot sign"):
             self.run_manifest(self.exe, skip_audit=True, sign_key=self.disk)
 
+    def test_predeploy_gate(self):
+        from release_provenance import verify_outputs
+        out = self.dist / "gate"
+        out.mkdir()
+        records = {}
+        for name in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64"):
+            (out / name).write_bytes(b"candidate")
+            records[name] = file_record(out / name)
+        manifest = {"applications": {"arm64": {}}, "helpers": {"arm64": {}},
+                    "base_images": {}, "artifacts": records}
+        (out / "BUILD_PROVENANCE.json").write_text(json.dumps(manifest))
+        verify_outputs(out, True, False)
+        for images in (True, False):
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                verify_outputs(out, False, images)
+        (out / "fidont-pi-arm64").write_bytes(b"corrupted")
+        with self.assertRaises(RuntimeError):
+            verify_outputs(out, True, False)
+        script = (ROOT / "vm-builder/build-touchly2.sh").read_text()
+        gate = script.index("verify_outputs(Path(")
+        self.assertLess(script.index("guest-units"), gate)
+        self.assertLess(gate, script.index("if $deploy; then"))
+        self.assertLess(gate, script.index("sudo systemctl stop fidont-pi"))
+
+    def test_ignored_source(self):
+        import subprocess
+        root = self.dist / "git"
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".gitignore").write_text("target/\n")
+        ignored = root / "pi-runner/src/target/local.rs"
+        ignored.parent.mkdir(parents=True)
+        ignored.write_text("// ignored")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected source"):
+            list(source_files(root))
+
     def test_vm_metadata(self):
         from vm_metadata import check
         folder = ROOT / "metadata"
@@ -125,6 +160,103 @@ class ReleaseTests(unittest.TestCase):
         live["authenticatorGetInfo"]["firmwareVersion"] += 1
         with self.assertRaises(ValueError):
             check(folder, live)
+
+    def bound_metadata(self, live):
+        anchor = live["mtcTrustAnchors"][0]
+        key = anchor["batchKeys"][0]
+        sub = anchor["subtrees"][0]
+        guid = live["authenticatorGetInfo"]["aaguid"]
+        digest = "a" * 64
+        evidence = (f"batch {guid} {digest} {anchor['caId']} {key['serial']} "
+                    f"{sub['start']} {sub['end']} {sub['rootHash']} {key['coseKey']}")
+        return {"statement": live, "store_sha256": digest}, evidence
+
+    def test_metadata_set_transaction(self):
+        from vm_metadata import check
+        folder = shutil.copytree(ROOT / "metadata", self.dist / "statements")
+        first = folder / "fidont_mds3_metadata.json"
+        last = folder / "metadata_mldsa87_mtc.json"
+        original = first.read_bytes()
+        live = json.loads(original)
+        live["authenticatorGetInfo"]["firmwareVersion"] += 1
+        live["authenticatorVersion"] += 1
+        envelope, evidence = self.bound_metadata(live)
+        saved = last.read_bytes()
+        last.write_text("{}")
+        with self.assertRaises(ValueError):
+            check(folder, envelope, write=True, evidence=evidence)
+        self.assertEqual(first.read_bytes(), original)
+        last.write_bytes(saved)
+        with patch("vm_metadata.exchange", side_effect=OSError("failed swap")):
+            with self.assertRaises(OSError):
+                check(folder, envelope, write=True, evidence=evidence)
+        self.assertEqual(first.read_bytes(), original)
+        check(folder, envelope, write=True, evidence=evidence)
+        check(folder, live)
+
+    def test_pin_policy(self):
+        from vm_metadata import validate_info
+        live = json.loads((ROOT / "metadata/fidont_mds3_metadata.json").read_text())
+        info = live["authenticatorGetInfo"]
+        info["options"]["alwaysUv"] = True
+        with self.assertRaisesRegex(ValueError, "PIN policy"):
+            validate_info(live)
+        details = live["userVerificationDetails"]
+        live["userVerificationDetails"] = [details[0], details[-1]]
+        validate_info(live)
+        info["minPINLength"] = 10
+        with self.assertRaisesRegex(ValueError, "PIN policy"):
+            validate_info(live)
+        for method in live["userVerificationDetails"]:
+            method[-1]["caDesc"]["minLength"] = 10
+        validate_info(live)
+
+    def test_inconsistent_live_info(self):
+        from vm_metadata import check
+        folder = shutil.copytree(ROOT / "metadata", self.dist / "metadata")
+        first = folder / "fidont_mds3_metadata.json"
+        original = first.read_bytes()
+        for key, value in (("algorithms", []), ("versions", ["U2F_V2"]), ("aaguid", "00"*16),
+                           ("attestationFormats", []), ("firmwareVersion", 0)):
+            live = json.loads(original)
+            live["authenticatorGetInfo"][key] = value
+            with self.assertRaises(ValueError):
+                check(folder, live, write=True)
+            self.assertEqual(first.read_bytes(), original)
+
+    def test_concurrent_edit(self):
+        import vm_metadata as vm
+        folder = shutil.copytree(ROOT / "metadata", self.dist / "metadata")
+        live = json.loads((folder / "fidont_mds3_metadata.json").read_text())
+        swap = vm.exchange
+
+        def race(stage, folder):
+            (folder / "notes").write_text("concurrent")
+            swap(stage, folder)
+
+        with patch("vm_metadata.exchange", side_effect=race):
+            with self.assertRaisesRegex(RuntimeError, "preserved"):
+                envelope, evidence = self.bound_metadata(live)
+                vm.check(folder, envelope, write=True, evidence=evidence)
+        self.assertEqual(next(self.dist.rglob("notes")).read_text(), "concurrent")
+
+    def test_mtc_binding(self):
+        from vm_metadata import check
+        folder = shutil.copytree(ROOT / "metadata", self.dist / "metadata")
+        live = json.loads((folder / "fidont_mds3_metadata.json").read_text())
+        envelope, evidence = self.bound_metadata(live)
+        check(folder, envelope, evidence=evidence)
+        with self.assertRaisesRegex(ValueError, "requires matching"):
+            check(folder, live, write=True)
+        for field in (1, 2, 6, 7, 8):
+            bad = evidence.split()
+            bad[field] = "0" * len(bad[field])
+            with self.assertRaises(ValueError):
+                check(folder, envelope, write=True, evidence=" ".join(bad))
+        live["aaguid"] = "11111111-1111-1111-1111-111111111111"
+        live["authenticatorGetInfo"]["aaguid"] = "1" * 32
+        with self.assertRaisesRegex(ValueError, "different store or AAGUID"):
+            check(folder, envelope, write=True, evidence=evidence)
 
     def test_ordered_algorithm_identity(self):
         status = {"algorithms": {"credential": [{"alg": n, "enabled": True} for n in [-7, -9]]}}

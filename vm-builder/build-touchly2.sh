@@ -25,24 +25,31 @@ if [[ $# != 1 || ! -f "$1" || $EUID == 0 ]]; then
   exit 2
 fi
 mkdir -p "$root"/{runs,cache,inputs}
-if $images; then
-  for arch in arm64 amd64; do
-    test -s "$root/inputs/fidont-ctap23-$arch.qcow2" || { echo "Missing $arch base image" >&2; exit 1; }
-  done
-  if [[ -f "$root/inputs/BASE_IMAGES.sha256" ]]; then
-    echo "==> Verifying base VM image checksums against $root/inputs/BASE_IMAGES.sha256..."
-    for arch in arm64 amd64; do
-      (cd "$root/inputs" && grep -E "^[0-9a-fA-F]{64} [ *](\./)?fidont-ctap23-${arch}\.qcow2$" BASE_IMAGES.sha256 | sha256sum -c -)
-    done
-    base_verified=true
-  elif ! $allow_unverified_base; then
-    echo "ERROR: Missing $root/inputs/BASE_IMAGES.sha256 (required for release builds; pass --allow-unverified-base for dev)." >&2
-    exit 1
-  fi
-fi
-
+exec 9>"$root/build.lock"
+flock 9
 run=$(mktemp -d "$root/runs/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 echo "Build directory: $run"
+if $images; then
+  # Freeze all inputs before compiling. The converter reads only these copies.
+  mkdir "$run/base"
+  if [[ -f "$root/inputs/BASE_IMAGES.sha256" ]]; then
+    cp "$root/inputs/BASE_IMAGES.sha256" "$run/base/"
+    base_verified=true
+  elif ! $allow_unverified_base; then
+    echo "ERROR: Missing $root/inputs/BASE_IMAGES.sha256" >&2
+    exit 1
+  fi
+  for arch in arm64 amd64; do
+    image="fidont-ctap23-$arch.qcow2"
+    cp --reflink=auto "$root/inputs/$image" "$run/base/$image"
+    chmod 0400 "$run/base/$image"
+    if $base_verified; then
+      (cd "$run/base" && grep -E "^[0-9a-fA-F]{64} [ *](\./)?fidont-ctap23-${arch}\.qcow2$" BASE_IMAGES.sha256 | sha256sum -c -)
+    fi
+    (cd "$run/base" && sha256sum "$image" > "$arch.sha256")
+  done
+fi
+
 out="$run/out"
 mkdir "$run/source" "$out"
 cp "$1" "$run/source.tar.gz"
@@ -51,8 +58,6 @@ cd "$run/source/fidont-pi-bundle/pi-runner"
 export PYTHONDONTWRITEBYTECODE=1
 export CARGO_TARGET_DIR="$root/cache"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
-exec 9>"$root/build.lock"
-flock 9
 rustup show
 
 # Validate incoming BUILD_PROVENANCE.json against extracted Cargo.toml / Cargo.lock / rust-toolchain.toml BEFORE compiling
@@ -236,70 +241,6 @@ PY
   return 1
 }
 
-if $deploy; then
-  # 1. Validate candidate binaries before touching the live system
-  test -x "$out/fidont-pi-arm64" && "$out/fidont-pi-arm64" --help >/dev/null
-  test -x "$out/fidont-provision-store-linux-arm64"
-  bash -n "$GADGET_SH"
-
-  HTTP_BASE="$(resolve_http_base)"
-  BACKUP_DIR="/var/backups/fidont-deploy/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  PREV_STATUS=$(curl -fsS --max-time 2 "${HTTP_BASE}/api/status" 2>/dev/null || true)
-  PREV_VERSION=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("version",""))' 2>/dev/null || true)
-  PREV_FIDONT_COMMIT=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("build",{}).get("fidont_commit",""))' 2>/dev/null || true)
-  PREV_OPENSK_COMMIT=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("build",{}).get("opensk_commit",""))' 2>/dev/null || true)
-
-  echo "==> Creating versioned backup in ${BACKUP_DIR} (previous version: ${PREV_VERSION:-unknown})..."
-  sudo install -d -m 0700 "$BACKUP_DIR"
-  STATE_TOOL="$PWD/scripts/deploy_state.py"
-  trap 'sudo systemctl start fidont-pi; exit 1' INT TERM HUP
-  sudo systemctl stop fidont-pi
-  if ! sudo python3 -I "$STATE_TOOL" prepare "$BACKUP_DIR" "$PREV_FIDONT_COMMIT" "$EXPECTED_FIDONT_COMMIT" "$out/fidont-provision-store-linux-arm64" "$out/fidont-pi-arm64" "$GADGET_SH"; then
-    sudo systemctl start fidont-pi
-    exit 1
-  fi
-  rollback_deploy() {
-    trap - INT TERM HUP
-    sudo systemctl stop fidont-pi || exit 1
-    if ! sudo python3 -I "$STATE_TOOL" recover "$BACKUP_DIR"; then
-      echo "Recovery stopped to preserve changed state. Service stopped, snapshot at $BACKUP_DIR" >&2
-      exit 1
-    fi
-    if ! sudo systemctl restart fidont-pi; then
-      echo "CRITICAL: Rollback restart of fidont-pi FAILED!" >&2
-      exit 1
-    fi
-    if verify_service_health "$PREV_VERSION" "$HTTP_BASE" "$PREV_FIDONT_COMMIT" "$PREV_OPENSK_COMMIT"; then
-      echo "ROLLBACK VERIFIED: restored previous fidont-pi (${PREV_VERSION:-unknown}) and verified original SHA-256 digests." >&2
-    else
-      echo "CRITICAL: Rollback binaries verified, but service health check FAILED!" >&2
-    fi
-    exit 1
-  }
-
-  # Run each deployment phase with explicit failure handling (independent of ERR trap inheritance)
-  trap 'rollback_deploy interrupted' INT TERM HUP
-  deploy_install_and_verify() {
-    sudo python3 -I "$STATE_TOOL" migrate "$BACKUP_DIR" || return 1
-    sudo chmod 0700 /var/lib/fidont || return 1
-    for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
-      if sudo test -f "$secret_file"; then
-        sudo chmod 0600 "$secret_file" || return 1
-      fi
-    done
-    sudo systemctl restart fidont-pi || return 1
-    echo "==> Running post-deploy health & metadata consistency checks against ${HTTP_BASE}..."
-    verify_service_health "$EXPECTED_VERSION" "$HTTP_BASE" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN" || return 1
-    return 0
-  }
-
-  if ! deploy_install_and_verify; then
-    rollback_deploy "install, restart, or health check failure"
-  fi
-  trap - INT TERM HUP
-  echo "==> Deployment SUCCEEDED for v${EXPECTED_VERSION} (backup retained at ${BACKUP_DIR})"
-fi
-
 BASE_META_JSON="$run/base_images.json"
 echo "{}" > "$BASE_META_JSON"
 
@@ -314,11 +255,13 @@ LOOP=""
 trap cleanup_mount EXIT
 for ARCH in arm64 amd64; do
   echo "==> [3/3] Verifying and updating ${ARCH} systemd-boot VM image..."
-  BASE_IMG="$root/inputs/fidont-ctap23-${ARCH}.qcow2"
-  BASE_SHA=$(sha256sum "$BASE_IMG" | awk '{print $1}')
+  BASE_IMG="$run/base/fidont-ctap23-${ARCH}.qcow2"
+  (cd "$run/base" && sha256sum -c "$ARCH.sha256")
+  BASE_SHA=$(cut -d ' ' -f1 "$run/base/$ARCH.sha256")
   RAW="$run/disk-${ARCH}.raw"
   MNT="$run/mnt-${ARCH}"
   qemu-img convert -f qcow2 -O raw "$BASE_IMG" "$RAW"
+  (cd "$run/base" && sha256sum -c "$ARCH.sha256")
   LOOP=$(sudo losetup -fP --show "$RAW")
   mkdir "$MNT"
   sudo mount "${LOOP}p2" "$MNT"
@@ -332,14 +275,20 @@ for ARCH in arm64 amd64; do
   if sudo test -f "$MNT/var/lib/fidont/store.bin"; then
     sudo chmod 0600 "$MNT/var/lib/fidont/store.bin"
   fi
-  # Inspect each guest store in memory using the native helper, including amd64 images.
-  sudo "$out/fidont-provision-store-linux-arm64" --metadata "$MNT/var/lib/fidont/store.bin" --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem | python3 -B scripts/vm_metadata.py
+  # Bind the issuer inside the disposable guest only. Reopen without any
+  # override, using the same profile lookup as the running authenticator.
+  helper="$out/fidont-provision-store-linux-arm64"
+  guest_store="$MNT/var/lib/fidont/store.bin"
+  sudo "$helper" --store "$guest_store" --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem
+  sudo "$helper" --vm-mtc "$guest_store" > "$run/$ARCH.mtc"
+  sudo "$helper" --vm-metadata "$guest_store" | python3 -B scripts/vm_metadata.py --mtc-evidence "$run/$ARCH.mtc"
   GUEST_KVER=$(ls -1 "$MNT/lib/modules" 2>/dev/null | head -n 1 || echo "unknown")
 
   sudo install -m 0755 "$out/fidont-pi-${ARCH}" "$MNT/usr/local/bin/fidont-pi"
   sudo install -m 0755 "$out/fidont-provision-store-linux-${ARCH}" "$MNT/usr/local/bin/fidont-provision-store"
   sudo install -m 0755 "$GADGET_SH" "$MNT/usr/local/bin/fidont-usb-gadget.sh"
 
+  sudo python3 -I scripts/deploy_state.py guest-units "$MNT"
   sudo sync
   sudo umount "$MNT"
   sudo losetup -d "$LOOP"
@@ -351,6 +300,8 @@ for ARCH in arm64 amd64; do
   qemu-img convert -f raw -O vmdk -o subformat=streamOptimized "$RAW" "$out/fidont-ctap23-${ARCH}-stream.vmdk"
   xz -T0 -k -f "$out/fidont-ctap23-${ARCH}.qcow2"
   mv "$out/fidont-ctap23-${ARCH}.qcow2.xz" "$out/FIDOnt-CTAP23-${ARCH}.qcow2.xz"
+  qemu-img check "$out/fidont-ctap23-${ARCH}.qcow2"
+  xz -t "$out/FIDOnt-CTAP23-${ARCH}.qcow2.xz"
   rm -f "$RAW"
 
   python3 - "$BASE_META_JSON" "$ARCH" "$BASE_SHA" "$GUEST_KVER" "$base_verified" <<'PY'
@@ -416,4 +367,77 @@ out_prov["applications"] = {
 PY
 
 sync -f "$run"
+python3 - "$out" "$native_only" "$images" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "scripts")
+from release_provenance import verify_outputs
+verify_outputs(Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true")
+PY
+echo "All requested outputs verified: $out"
+
+if $deploy; then
+  # 1. Validate candidate binaries before touching the live system
+  test -x "$out/fidont-pi-arm64" && "$out/fidont-pi-arm64" --help >/dev/null
+  test -x "$out/fidont-provision-store-linux-arm64"
+  bash -n "$GADGET_SH"
+
+  HTTP_BASE="$(resolve_http_base)"
+  BACKUP_DIR="/var/backups/fidont-deploy/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  PREV_STATUS=$(curl -fsS --max-time 2 "${HTTP_BASE}/api/status" 2>/dev/null || true)
+  PREV_VERSION=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("version",""))' 2>/dev/null || true)
+  PREV_FIDONT_COMMIT=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("build",{}).get("fidont_commit",""))' 2>/dev/null || true)
+  PREV_OPENSK_COMMIT=$(printf '%s' "$PREV_STATUS" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("build",{}).get("opensk_commit",""))' 2>/dev/null || true)
+
+  echo "==> Creating versioned backup in ${BACKUP_DIR} (previous version: ${PREV_VERSION:-unknown})..."
+  sudo install -d -m 0700 "$BACKUP_DIR"
+  STATE_TOOL="$PWD/scripts/deploy_state.py"
+  trap 'sudo systemctl start fidont-pi; exit 1' INT TERM HUP
+  sudo systemctl stop fidont-pi
+  if ! sudo python3 -I "$STATE_TOOL" prepare "$BACKUP_DIR" "$PREV_FIDONT_COMMIT" "$EXPECTED_FIDONT_COMMIT" "$out/fidont-provision-store-linux-arm64" "$out/fidont-pi-arm64" "$GADGET_SH"; then
+    sudo systemctl start fidont-pi
+    exit 1
+  fi
+  rollback_deploy() {
+    trap - INT TERM HUP
+    sudo systemctl stop fidont-pi || exit 1
+    if ! sudo python3 -I "$STATE_TOOL" recover "$BACKUP_DIR"; then
+      echo "Recovery stopped to preserve changed state. Service stopped, snapshot at $BACKUP_DIR" >&2
+      exit 1
+    fi
+    if ! sudo systemctl restart fidont-pi; then
+      echo "CRITICAL: Rollback restart of fidont-pi FAILED!" >&2
+      exit 1
+    fi
+    if verify_service_health "$PREV_VERSION" "$HTTP_BASE" "$PREV_FIDONT_COMMIT" "$PREV_OPENSK_COMMIT"; then
+      echo "ROLLBACK VERIFIED: restored previous fidont-pi (${PREV_VERSION:-unknown}) and verified original SHA-256 digests." >&2
+    else
+      echo "CRITICAL: Rollback binaries verified, but service health check FAILED!" >&2
+    fi
+    exit 1
+  }
+
+  # Run each deployment phase with explicit failure handling (independent of ERR trap inheritance)
+  trap 'rollback_deploy interrupted' INT TERM HUP
+  deploy_install_and_verify() {
+    sudo python3 -I "$STATE_TOOL" migrate "$BACKUP_DIR" || return 1
+    sudo chmod 0700 /var/lib/fidont || return 1
+    for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
+      if sudo test -f "$secret_file"; then
+        sudo chmod 0600 "$secret_file" || return 1
+      fi
+    done
+    sudo systemctl restart fidont-pi || return 1
+    echo "==> Running post-deploy health & metadata consistency checks against ${HTTP_BASE}..."
+    verify_service_health "$EXPECTED_VERSION" "$HTTP_BASE" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN" || return 1
+    return 0
+  }
+
+  if ! deploy_install_and_verify; then
+    rollback_deploy "install, restart, or health check failure"
+  fi
+  trap - INT TERM HUP
+  echo "==> Deployment SUCCEEDED for v${EXPECTED_VERSION} (backup retained at ${BACKUP_DIR})"
+fi
+
 echo "Build complete: $out"
