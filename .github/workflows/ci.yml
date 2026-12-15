@@ -41,6 +41,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Check release packaging and provenance
+        run: |
+          bash -n pi-runner/package-bundle.sh
+          bash -n vm-builder/build-touchly2.sh
+          python3 vm-builder/test_release.py
       - name: Install pinned Rust toolchain
         run: rustup show
         working-directory: pi-runner

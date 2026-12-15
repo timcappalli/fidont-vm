@@ -87,6 +87,31 @@ fn main() {
         })
         .unwrap_or_else(|| "unknown".to_string());
 
+    for path in [
+        "Cargo.lock",
+        "build.rs",
+        "src",
+        "tests",
+        "scripts",
+        "../metadata",
+        "install-pi5.sh",
+        "package-bundle.sh",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let digest = Command::new("python3")
+        .args(["-B", "scripts/release_provenance.py"])
+        .output()
+        .expect("python3 required to fingerprint runner sources");
+    assert!(
+        digest.status.success(),
+        "source fingerprint: {}",
+        String::from_utf8_lossy(&digest.stderr)
+    );
+    println!(
+        "cargo:rustc-env=FIDONT_SOURCE_SHA256={}",
+        String::from_utf8_lossy(&digest.stdout).trim()
+    );
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
 
     println!("cargo:rustc-env=FIDONT_BUILD_COMMIT={fidont_commit}");

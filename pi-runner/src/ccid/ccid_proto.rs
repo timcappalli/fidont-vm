@@ -54,13 +54,19 @@ pub fn build_atr() -> Vec<u8> {
 /// Trait implemented by the smart-card APDU dispatcher (Security Domain + FIDO2 applet).
 pub trait SmartCardCardHandler {
     fn power_on(&mut self);
+    fn try_power_on(&mut self) -> bool {
+        self.power_on();
+        true
+    }
     fn power_off(&mut self);
+    fn abort(&mut self) {}
     fn transceive_apdu(&mut self, capdu: &[u8]) -> Vec<u8>;
 }
 
 /// Stateful USB CCID slot 0 protocol engine supporting Extended APDU level exchange
 /// (including multi-packet CCID `wLevelParameter` chaining for payloads > USB buffer).
 pub struct CcidEngine {
+    transfer: Option<u8>,
     powered: bool,
     t1_params: [u8; 7],
     rx_chain: Vec<u8>,
@@ -71,6 +77,7 @@ pub struct CcidEngine {
 impl Default for CcidEngine {
     fn default() -> Self {
         Self {
+            transfer: None,
             powered: false,
             t1_params: T1_PROTOCOL_PARAMS,
             rx_chain: Vec::new(),
@@ -88,11 +95,24 @@ impl CcidEngine {
     /// Resets slot power, T=1 parameters, and any in-flight CCID chaining buffers
     /// upon USB bus reset, interface disable, or disconnect.
     pub fn reset(&mut self) {
+        self.transfer = None;
         self.powered = false;
         self.t1_params = T1_PROTOCOL_PARAMS;
         self.rx_chain.clear();
         self.tx_chain.clear();
         self.tx_offset = 0;
+    }
+
+    pub fn reject_abort(&self, slot: u8, seq: u8) -> Vec<u8> {
+        build_ccid_reply(
+            RDR_TO_PC_SLOT_STATUS,
+            slot,
+            seq,
+            CMD_STATUS_FAILED | self.icc_status(),
+            ERR_CMD_NOT_SUPPORTED,
+            0,
+            &[],
+        )
     }
 
     fn icc_status(&self) -> u8 {
@@ -138,15 +158,28 @@ impl CcidEngine {
 
         match msg_type {
             PC_TO_RDR_ICC_POWER_ON => {
+                if !card.try_power_on() {
+                    return build_ccid_reply(
+                        RDR_TO_PC_DATA_BLOCK,
+                        slot,
+                        seq,
+                        CMD_STATUS_FAILED | ICC_INACTIVE,
+                        0xe0,
+                        0,
+                        &[],
+                    );
+                }
+                self.transfer = None;
                 self.powered = true;
                 self.rx_chain.clear();
                 self.tx_chain.clear();
                 self.tx_offset = 0;
-                card.power_on();
+
                 let atr = build_atr();
                 build_ccid_reply(RDR_TO_PC_DATA_BLOCK, slot, seq, ICC_ACTIVE, 0, 0, &atr)
             }
             PC_TO_RDR_ICC_POWER_OFF => {
+                self.transfer = None;
                 self.powered = false;
                 self.rx_chain.clear();
                 self.tx_chain.clear();
@@ -193,6 +226,11 @@ impl CcidEngine {
                 )
             }
             PC_TO_RDR_ABORT => {
+                if self.transfer != Some(seq) || dw_len != 0 {
+                    return self.reject_abort(slot, seq);
+                }
+                self.transfer = None;
+                card.abort();
                 self.rx_chain.clear();
                 self.tx_chain.clear();
                 self.tx_offset = 0;
@@ -204,9 +242,21 @@ impl CcidEngine {
             PC_TO_RDR_XFR_BLOCK => {
                 if !self.powered {
                     // Auto-activate if host skips explicit PowerOn
+                    if !card.try_power_on() {
+                        return build_ccid_reply(
+                            RDR_TO_PC_DATA_BLOCK,
+                            slot,
+                            seq,
+                            CMD_STATUS_FAILED | ICC_INACTIVE,
+                            0xe0,
+                            0,
+                            &[],
+                        );
+                    }
+                    self.transfer = None;
                     self.powered = true;
-                    card.power_on();
                 }
+                self.transfer = Some(seq);
                 self.handle_xfr_block(slot, seq, w_level, data, card)
             }
             _ => build_ccid_reply(

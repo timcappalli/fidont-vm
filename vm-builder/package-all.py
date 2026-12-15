@@ -5,7 +5,10 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import lzma
 import plistlib
+import re
+import sys
 import shutil
 import subprocess
 import tarfile
@@ -13,6 +16,12 @@ import tomllib
 import uuid
 import zipfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pi-runner" / "scripts"))
+from release_provenance import (
+    source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
+    file_record, verify_binary, verify_identity,
+)
 
 UTM_QEMU_RES = Path("/Applications/UTM.app/Contents/Resources/qemu")
 VMWARE_TEMPLATE = Path("/Applications/VMware Fusion.app/Contents/Resources/template.vmx")
@@ -189,8 +198,9 @@ def build_vmware_and_ova(dist_dir: Path, arch: str) -> tuple[Path, Path]:
     out_ova = dist_dir / f"FIDOnt-CTAP23-{arch}.ova"
     if out_ova.exists():
         out_ova.unlink()
-    if OVFTOOL.is_file():
-        subprocess.run([str(OVFTOOL), "--overwrite", "--quiet", str(vmx_path), str(out_ova)], check=True)
+    if not OVFTOOL.is_file():
+        raise RuntimeError("OVF Tool is required to create the OVA")
+    subprocess.run([str(OVFTOOL), "--overwrite", "--quiet", str(vmx_path), str(out_ova)], check=True)
     return out_vm_zip, out_ova
 
 
@@ -248,46 +258,6 @@ def infer_target_arch(filename: str) -> str:
     return "multi"
 
 
-def extract_binary_build_identity(bin_bytes: bytes) -> dict | None:
-    prefix = b"FIDONT_BUILD_IDENTITY={"
-    idx = bin_bytes.find(prefix)
-    if idx < 0:
-        return None
-    start = idx + len(b"FIDONT_BUILD_IDENTITY=")
-    end = bin_bytes.find(b"\x00", start)
-    raw = bin_bytes[start:end if end > 0 else start + 512]
-    return json.loads(raw.decode("utf-8"))
-
-
-def verify_binary_build_identity(
-    label: str,
-    bin_bytes: bytes,
-    expected_version: str,
-    expected_commit: str,
-    expected_opensk_rev: str,
-    expected_toolchain: str,
-    expected_target: str | None = None,
-) -> list[str]:
-    errors: list[str] = []
-    ident = extract_binary_build_identity(bin_bytes)
-    if ident is None:
-        errors.append(f"{label} missing compiled FIDONT_BUILD_IDENTITY marker")
-        return errors
-    binfo = ident.get("build", {})
-    checks = [
-        ("version", ident.get("version", ""), expected_version),
-        ("build.fidont_commit", binfo.get("fidont_commit", ""), expected_commit),
-        ("build.opensk_commit", binfo.get("opensk_commit", ""), expected_opensk_rev),
-        ("build.rust_toolchain", binfo.get("rust_toolchain", ""), expected_toolchain),
-    ]
-    if expected_target:
-        checks.append(("build.target", binfo.get("target", ""), expected_target))
-    for field, act, exp in checks:
-        if exp and act != exp:
-            errors.append(f"{label} compiled {field}={act!r} != expected {exp!r}")
-    return errors
-
-
 def verify_tarball_provenance(
     tar_path: Path,
     expected_version: str,
@@ -295,81 +265,156 @@ def verify_tarball_provenance(
     expected_opensk_rev: str,
     expected_toolchain: str,
     expected_lock_sha256: str,
+    source_sha256: str,
+    source_dirty: bool,
     allow_missing_provenance: bool = False,
 ) -> dict:
-    """Verify embedded Cargo.toml, Cargo.lock, rust-toolchain.toml, and BUILD_PROVENANCE.json
-    inside fidont-pi-bundle.tar.gz / fidont-tools.tar.gz, rejecting any mismatch or missing provenance."""
-    mismatches: list[str] = []
-    embedded_prov: dict = {}
+    expected = dict(fidont_vm_version=expected_version, fidont_vm_commit=expected_commit,
+                    opensk_commit=expected_opensk_rev, rust_toolchain=expected_toolchain,
+                    cargo_lock_sha256=expected_lock_sha256, source_sha256=source_sha256, source_dirty=source_dirty)
+    root = tar_path.name.removesuffix(".tar.gz")
     with tarfile.open(tar_path, "r:gz") as tf:
-        members = {m.name.lstrip("./"): m for m in tf.getmembers() if m.isfile()}
+        members = {}
+        for m in tf:
+            if m.isdir():
+                continue
+            name = m.name.removeprefix("./")
+            if not name.startswith(root + "/") or not m.isfile() or ".." in Path(name).parts:
+                raise RuntimeError(f"Unexpected archive entry {name}")
+            key = name[len(root)+1:]
+            if key in members or Path(key).as_posix() != key:
+                raise RuntimeError(f"Duplicate or ambiguous archive entry {name}")
+            members[key] = m
+        prov = members.pop("BUILD_PROVENANCE.json", None)
+        if prov is None:
+            if allow_missing_provenance:
+                return {}
+            raise RuntimeError(f"{root}: missing BUILD_PROVENANCE.json")
+        data = json.load(tf.extractfile(prov))
+        check_sources(data, expected)
+        expected_arch = "aarch64" if root == "fidont-pi-bundle" else "multi"
+        if data.get("target_arch") != expected_arch or data.get("bundle_kind") not in ("source", "release"):
+            raise RuntimeError(f"{root}: invalid bundle kind or target")
+        inventory = data.get("artifacts", {})
+        if not members or not isinstance(inventory, dict) or set(members) != set(inventory):
+            raise RuntimeError(f"{root}: incomplete archive inventory")
+        # Read in archive order. Seeking backwards repeatedly in a vendored gzip is expensive.
+        contents = {}
+        for name, member in members.items():
+            with tf.extractfile(member) as stream:
+                if name in ("pi-runner/Cargo.toml", "pi-runner/rust-toolchain.toml", "bin/fidont-pi"):
+                    contents[name] = stream.read()
+                    digest = hashlib.sha256(contents[name]).hexdigest()
+                else:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            check_record(name, inventory[name], {"size_bytes": member.size, "sha256": digest})
+        if root == "fidont-pi-bundle":
+            required = {"pi-runner/Cargo.toml", "pi-runner/rust-toolchain.toml", "pi-runner/Cargo.lock"}
+            if not required <= members.keys():
+                raise RuntimeError("Incomplete Pi source bundle")
+            if inventory_digest(inventory) != source_sha256:
+                raise RuntimeError("Archive runner sources differ from checkout")
+            cargo = tomllib.loads(contents["pi-runner/Cargo.toml"].decode())
+            tool = tomllib.loads(contents["pi-runner/rust-toolchain.toml"].decode())
+            if (cargo["package"]["version"] != expected_version
+                    or cargo["dependencies"]["opensk"]["rev"] != expected_opensk_rev
+                    or tool["toolchain"]["channel"] != expected_toolchain
+                    or inventory["pi-runner/Cargo.lock"]["sha256"] != expected_lock_sha256):
+                raise RuntimeError("Embedded Pi Cargo inputs do not match release")
+            if data.get("bundle_kind") == "release" and "bin/fidont-pi" not in members:
+                raise RuntimeError("Release Pi bundle missing bin/fidont-pi")
+        if data.get("bundle_kind") == "release":
+            for arch in TARGETS:
+                if f"bin/fidont-provision-store-linux-{arch}" not in members:
+                    raise RuntimeError(f"Missing {arch} provisioning executable")
+        if "bin/fidont-pi" in members:
+            ident = extract_binary_build_identity(contents["bin/fidont-pi"])
+            verify_identity("bin/fidont-pi", ident, expected, "arm64")
+            if (data.get("application") != ident or data.get("prebuilt_binaries_verified") is not True
+                    or data.get("fidont_pi_arm64_sha256") != inventory["bin/fidont-pi"]["sha256"]):
+                raise RuntimeError("Missing or inconsistent embedded fidont-pi identity/digest")
+        return data
 
-        prov_key = next((k for k in members if k.endswith("/BUILD_PROVENANCE.json") or k == "BUILD_PROVENANCE.json"), None)
-        if prov_key is None:
-            if not allow_missing_provenance:
-                mismatches.append("missing BUILD_PROVENANCE.json")
-        else:
-            raw = tf.extractfile(members[prov_key]).read().decode("utf-8")
-            embedded_prov = json.loads(raw)
-            for field, exp in (
-                ("fidont_vm_version", expected_version),
-                ("fidont_vm_commit", expected_commit),
-                ("opensk_commit", expected_opensk_rev),
-                ("rust_toolchain", expected_toolchain),
-                ("cargo_lock_sha256", expected_lock_sha256),
-            ):
-                act = embedded_prov.get(field, "")
-                if not act or act != exp:
-                    mismatches.append(f"BUILD_PROVENANCE.json {field}={act!r} != expected {exp!r}")
 
-        cargo_key = next((k for k in members if k.endswith("/pi-runner/Cargo.toml")), None)
-        if cargo_key is not None:
-            ct = tomllib.loads(tf.extractfile(members[cargo_key]).read().decode("utf-8"))
-            b_ver = ct.get("package", {}).get("version", "")
-            b_osk = ct.get("dependencies", {}).get("opensk", {}).get("rev", "")
-            if b_ver != expected_version:
-                mismatches.append(f"embedded Cargo.toml version={b_ver!r} != expected {expected_version!r}")
-            if b_osk != expected_opensk_rev:
-                mismatches.append(f"embedded Cargo.toml opensk.rev={b_osk!r} != expected {expected_opensk_rev!r}")
+def vm_sources(arch):
+    disk = f"fidont-ctap23-{arch}"
+    prefix = f"FIDOnt-CTAP23-{arch}"
+    return {
+        prefix + ".utm.zip": disk + ".qcow2",
+        prefix + ".vmwarevm.zip": disk + ".vmdk",
+        prefix + ".ova": disk + ".vmdk",
+        prefix + ".qcow2.xz": disk + ".qcow2",
+    }
 
-        lock_key = next((k for k in members if k.endswith("/pi-runner/Cargo.lock")), None)
-        if lock_key is not None:
-            b_lock_sha = hashlib.sha256(tf.extractfile(members[lock_key]).read()).hexdigest()
-            if b_lock_sha != expected_lock_sha256:
-                mismatches.append(f"embedded Cargo.lock sha256={b_lock_sha} != expected {expected_lock_sha256}")
 
-        tc_key = next((k for k in members if k.endswith("/pi-runner/rust-toolchain.toml")), None)
-        if tc_key is not None and expected_toolchain:
-            tc = tomllib.loads(tf.extractfile(members[tc_key]).read().decode("utf-8"))
-            b_tc = tc.get("toolchain", {}).get("channel", "")
-            if b_tc != expected_toolchain:
-                mismatches.append(f"embedded rust-toolchain.toml channel={b_tc!r} != expected {expected_toolchain!r}")
+VM_SOURCES = {name: src for arch in TARGETS for name, src in vm_sources(arch).items()}
+BINARIES = {name for arch in TARGETS for name in (f"fidont-pi-{arch}", f"fidont-provision-store-linux-{arch}")}
+BUNDLES = {"fidont-pi-bundle.tar.gz", "fidont-tools.tar.gz"}
+METADATA = "fidont_mds3_metadata.json"
+RECEIPT = "PACKAGING_PROVENANCE.json"
 
-        bin_key = next((k for k in members if k.endswith("/bin/fidont-pi")), None)
-        if bin_key is not None:
-            bin_bytes = tf.extractfile(members[bin_key]).read()
-            mismatches.extend(
-                verify_binary_build_identity(
-                    "embedded bin/fidont-pi",
-                    bin_bytes,
-                    expected_version=expected_version,
-                    expected_commit=expected_commit,
-                    expected_opensk_rev=expected_opensk_rev,
-                    expected_toolchain=expected_toolchain,
-                    expected_target="aarch64-unknown-linux-gnu",
-                )
-            )
-            rec_sha = embedded_prov.get("fidont_pi_arm64_sha256", "")
-            if rec_sha:
-                act_sha = hashlib.sha256(bin_bytes).hexdigest()
-                if act_sha != rec_sha:
-                    mismatches.append(f"embedded bin/fidont-pi sha256={act_sha} != BUILD_PROVENANCE {rec_sha}")
 
-    if mismatches:
-        raise RuntimeError(
-            f"Artifact provenance mismatch in {tar_path.name}: " + "; ".join(mismatches)
-        )
-    return embedded_prov
+def verify_builder(dist_dir, expected, names):
+    prov = json.loads((dist_dir / "BUILD_PROVENANCE.json").read_text())
+    check_sources(prov, expected)
+    inventory = prov.get("artifacts")
+    if not isinstance(inventory, dict) or not inventory:
+        raise RuntimeError("Missing or empty builder inventory")
+    if not re.fullmatch("[0-9a-f]{64}", prov.get("source_archive_sha256", "")):
+        raise RuntimeError("Missing builder source archive SHA-256")
+    for name, record in inventory.items():
+        if Path(name).name != name or not name:
+            raise RuntimeError(f"Invalid builder artifact name: {name}")
+        check_record(name, record, file_record(dist_dir / name))
+    required = set(names) & BINARIES
+    for arch in TARGETS:
+        outputs = set(vm_sources(arch).values()) | {
+            f"fidont-ctap23-{arch}-stream.vmdk", f"FIDOnt-CTAP23-{arch}.qcow2.xz",
+            f"fidont-pi-{arch}", f"fidont-provision-store-linux-{arch}",
+        }
+        required.update(n for n in outputs if (dist_dir / n).exists())
+    for arch in TARGETS:
+        images = vm_sources(arch)
+        if names & images.keys() or images.keys() & inventory.keys() or set(images.values()) & inventory.keys():
+            base = prov.get("base_images", {}).get(arch, {})
+            if base.get("verified") is not True or not re.fullmatch("[0-9a-f]{64}", base.get("base_image_sha256", "")):
+                raise RuntimeError(f"Missing verified {arch} base image digest")
+            required.update(images.values())
+            required.update((f"fidont-ctap23-{arch}-stream.vmdk", f"FIDOnt-CTAP23-{arch}.qcow2.xz"))
+        if names & images.keys() or f"fidont-pi-{arch}" in required or f"fidont-provision-store-linux-{arch}" in required:
+            binary = f"fidont-pi-{arch}"
+            required.update((binary, f"fidont-provision-store-linux-{arch}"))
+            identity = verify_binary(dist_dir / binary, expected, arch)
+            if prov.get("applications", {}).get(arch) != identity:
+                raise RuntimeError(f"Missing or inconsistent {arch} application identity")
+    if missing := required - inventory.keys():
+        raise RuntimeError(f"Missing builder records: {sorted(missing)}")
+    return prov
+
+
+def verify_vm(dist_dir, name, actual, builder, receipts):
+    source = VM_SOURCES[name]
+    record = builder["artifacts"][source]
+    if name.endswith(".qcow2.xz"):
+        check_record(name, builder["artifacts"].get(name), actual)
+        with lzma.open(dist_dir / name) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            check_record(source, record, {"size_bytes": stream.tell(), "sha256": digest})
+    else:
+        receipt = receipts.get(name, {})
+        check_record(name, receipt, actual)
+        if receipt.get("source_image") != {"name": source, **record}:
+            raise RuntimeError(f"{name}: wrong source image in conversion receipt")
+    if name.endswith(".zip"):
+        member = name.removesuffix(".zip") + ("/Data/" if name.endswith(".utm.zip") else "/") + source
+        with zipfile.ZipFile(dist_dir / name) as z:
+            disks = [n for n in z.namelist() if n.endswith((".qcow2", ".vmdk"))]
+            if disks != [member]:
+                raise RuntimeError(f"Unexpected disk contents in {name}")
+            with z.open(member) as stream:
+                check_record(member, record, {"size_bytes": z.getinfo(member).file_size,
+                                             "sha256": hashlib.file_digest(stream, "sha256").hexdigest()})
+    return {"name": source, **record}
 
 
 def write_cyclonedx_sbom(
@@ -433,6 +478,10 @@ def write_intoto_provenance(
             "buildDefinition": {
                 "buildType": "https://github.com/ve7jtb/fidont-vm/build/v1",
                 "externalParameters": {
+                    "provenance_verified": manifest["provenance_verified"],
+                    "artifact_provenance": artifacts,
+                    "source": manifest["sources"]["fidont_vm"],
+                    "audit_status": manifest["security_audit"]["status"],
                     "release_version": manifest["release_version"],
                     "fidont_vm_commit": manifest["sources"]["fidont_vm"]["commit"],
                     "opensk_commit": manifest["sources"]["opensk"]["rev"],
@@ -457,8 +506,9 @@ def write_intoto_provenance(
             check=True,
         )
         candidate = prov_path.with_suffix(prov_path.suffix + ".sig")
-        if candidate.is_file():
-            sig_path = candidate
+        if not candidate.is_file() or not candidate.stat().st_size:
+            raise RuntimeError("Signing produced no signature")
+        sig_path = candidate
     return prov_path, sig_path
 
 
@@ -485,47 +535,34 @@ def write_release_manifest(
     rust_toolchain = toolchain_toml.get("toolchain", {}).get("channel", "")
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Verify dist-dir BUILD_PROVENANCE.json sidecar (required whenever VM/binary artifacts are present)
-    dist_prov_path = dist_dir / "BUILD_PROVENANCE.json"
-    dist_prov: dict = {}
-    has_vm_artifacts = any(
-        f.name.endswith((".qcow2.xz", ".utm.zip", ".vmwarevm.zip", ".ova"))
-        for f in files
-        if f.is_file()
-    )
-    if dist_prov_path.is_file():
-        dist_prov = json.loads(dist_prov_path.read_text(encoding="utf-8"))
-        for field, expected in (
-            ("fidont_vm_version", release_version),
-            ("fidont_vm_commit", fidont_commit),
-            ("opensk_commit", opensk_rev),
-            ("rust_toolchain", rust_toolchain),
-            ("cargo_lock_sha256", cargo_lock_sha256),
-        ):
-            actual = dist_prov.get(field, "")
-            if not actual or actual != expected:
-                raise RuntimeError(
-                    f"dist-dir BUILD_PROVENANCE.json mismatch on {field}: {actual!r} != expected {expected!r}"
-                )
-        # Verify EVERY builder-recorded artifact hash & size in dist_dir against actual files on disk
-        builder_artifacts = dist_prov.get("artifacts", {})
-        for art_name, rec in builder_artifacts.items():
-            art_path = dist_dir / art_name
-            if not art_path.is_file():
-                continue
-            actual_size = art_path.stat().st_size
-            actual_sha = sha256_file(art_path)
-            if rec.get("size_bytes") != actual_size or rec.get("sha256") != actual_sha:
-                raise RuntimeError(
-                    f"Builder provenance mismatch for {art_name}: "
-                    f"expected sha256={rec.get('sha256')} size={rec.get('size_bytes')}, "
-                    f"got sha256={actual_sha} size={actual_size}"
-                )
-    elif has_vm_artifacts and not allow_missing_provenance:
-        raise RuntimeError(
-            f"Missing {dist_prov_path}: release builds with VM artifacts require builder BUILD_PROVENANCE.json "
-            "(pass --allow-missing-provenance for local dev only)"
-        )
+    dirty = dirty_tree(repo_root)
+    digest = source_digest(repo_root)
+    verified = not (skip_audit or allow_missing_provenance or dirty)
+    if dirty and not allow_missing_provenance:
+        raise RuntimeError("Production release requires a clean checkout")
+    expected = dict(source_sha256=digest, source_dirty=dirty, fidont_vm_version=release_version, fidont_vm_commit=fidont_commit,
+                    opensk_commit=opensk_rev, rust_toolchain=rust_toolchain,
+                    cargo_lock_sha256=cargo_lock_sha256)
+    names = {f.name for f in files}
+    if not names or len(names) != len(files) or any(f.parent.resolve() != dist_dir.resolve() for f in files):
+        raise RuntimeError("Expected a nonempty list of distinct distribution files")
+    if unknown := names - VM_SOURCES.keys() - BINARIES - BUNDLES - {METADATA}:
+        raise RuntimeError(f"No provenance verifier for {sorted(unknown)}")
+    if not verified and sign_key:
+        raise RuntimeError("Cannot sign an unverified development manifest")
+    dist_prov = {}
+    receipts = {}
+    if names & (set(VM_SOURCES) | BINARIES) and not allow_missing_provenance:
+        if not (dist_dir / "BUILD_PROVENANCE.json").is_file():
+            raise RuntimeError("Missing builder BUILD_PROVENANCE.json")
+        dist_prov = verify_builder(dist_dir, expected, names)
+        if any(n.endswith((".ova", ".zip")) for n in names):
+            receipt_path = dist_dir / RECEIPT
+            if not receipt_path.is_file():
+                raise RuntimeError("Missing VM conversion receipts. Repackage from verified disks.")
+            receipts = json.loads(receipt_path.read_text())
+    if not allow_missing_provenance and not re.fullmatch("[0-9a-f]{40}", fidont_commit):
+        raise RuntimeError("Missing checkout commit for release verification")
 
     audit_info = run_cargo_audit(pi_runner / "Cargo.lock", skip_audit=skip_audit)
 
@@ -541,49 +578,40 @@ def write_release_manifest(
         key=lambda d: (d["name"], d["version"]),
     )
 
-    builder_artifacts = dist_prov.get("artifacts", {}) if isinstance(dist_prov, dict) else {}
     artifacts = []
     for f in files:
-        if not f.is_file():
-            continue
-        actual_size = f.stat().st_size
-        actual_sha = sha256_file(f)
-        embedded_prov: dict = {}
-        if f.name.endswith(".tar.gz"):
+        actual = file_record(f)
+        if not actual["size_bytes"]:
+            raise RuntimeError(f"Empty artifact {f.name}")
+        embedded_prov = {}
+        details = {}
+        arch = infer_target_arch(f.name)
+        if f.name in BUNDLES:
             embedded_prov = verify_tarball_provenance(
-                f,
-                expected_version=release_version,
-                expected_commit=fidont_commit,
-                expected_opensk_rev=opensk_rev,
-                expected_toolchain=rust_toolchain,
-                expected_lock_sha256=cargo_lock_sha256,
-                allow_missing_provenance=allow_missing_provenance,
+                f, release_version, fidont_commit, opensk_rev, rust_toolchain,
+                cargo_lock_sha256, digest, dirty, allow_missing_provenance,
             )
-        if f.name in ("fidont-pi-arm64", "fidont-pi-amd64"):
-            exp_target = "aarch64-unknown-linux-gnu" if f.name.endswith("arm64") else "x86_64-unknown-linux-gnu"
-            bin_errs = verify_binary_build_identity(
-                f.name,
-                f.read_bytes(),
-                expected_version=release_version,
-                expected_commit=fidont_commit,
-                expected_opensk_rev=opensk_rev,
-                expected_toolchain=rust_toolchain,
-                expected_target=exp_target,
-            )
-            if bin_errs:
-                raise RuntimeError(f"Compiled binary identity mismatch: {'; '.join(bin_errs)}")
-        if f.name in builder_artifacts:
-            rec = builder_artifacts[f.name]
-            if rec.get("size_bytes") != actual_size or rec.get("sha256") != actual_sha:
-                raise RuntimeError(
-                    f"Packaged artifact mismatch for {f.name}: "
-                    f"builder recorded sha256={rec.get('sha256')} size={rec.get('size_bytes')}, "
-                    f"found sha256={actual_sha} size={actual_size}"
-                )
-        elif f.name.endswith(".qcow2.xz") and builder_artifacts and not allow_missing_provenance:
-            raise RuntimeError(
-                f"VM artifact {f.name} is not listed in builder BUILD_PROVENANCE.json artifacts"
-            )
+            details["bundle_kind"] = embedded_prov.get("bundle_kind")
+            if "application" in embedded_prov:
+                details["application"] = embedded_prov["application"]
+            if embedded_prov:
+                details["executables"] = {k: v for k, v in embedded_prov["artifacts"].items() if k.startswith("bin/")}
+                details["inventory_entries"] = len(embedded_prov["artifacts"])
+                for key, rec in embedded_prov["artifacts"].items():
+                    binary = "fidont-pi-arm64" if key == "bin/fidont-pi" else Path(key).name
+                    if key.startswith("bin/") and binary in BINARIES and dist_prov:
+                        check_record(key, dist_prov["artifacts"].get(binary), rec)
+        elif f.name == METADATA:
+            check_record(f.name, file_record(repo_root / "metadata" / METADATA), actual)
+        elif dist_prov:
+            details["source_archive_sha256"] = dist_prov["source_archive_sha256"]
+            if f.name in VM_SOURCES:
+                details["source_image"] = verify_vm(dist_dir, f.name, actual, dist_prov, receipts)
+                details["base_image"] = dist_prov["base_images"][arch]
+            else:
+                check_record(f.name, dist_prov["artifacts"].get(f.name), actual)
+            if f.name in VM_SOURCES or f.name.startswith("fidont-pi-"):
+                details["application"] = dist_prov["applications"][arch]
         built_at = (
             embedded_prov.get("built_at_utc")
             or dist_prov.get("built_at_utc")
@@ -592,8 +620,8 @@ def write_release_manifest(
         artifacts.append(
             {
                 "name": f.name,
-                "size_bytes": actual_size,
-                "sha256": actual_sha,
+                **actual,
+                **details,
                 "target_arch": embedded_prov.get("target_arch") or infer_target_arch(f.name),
                 "fidont_vm_version": release_version,
                 "fidont_vm_commit": fidont_commit,
@@ -601,7 +629,7 @@ def write_release_manifest(
                 "rust_toolchain": rust_toolchain,
                 "cargo_lock_sha256": cargo_lock_sha256,
                 "built_at_utc": built_at,
-                "provenance_verified": True,
+                "provenance_verified": verified,
             }
         )
 
@@ -609,7 +637,8 @@ def write_release_manifest(
     extra_outputs = [sbom_path]
 
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "provenance_verified": verified,
         "release_version": release_version,
         "generated_at_utc": generated_at,
         "cargo_lock_sha256": cargo_lock_sha256,
@@ -618,7 +647,7 @@ def write_release_manifest(
                 "commit": fidont_commit,
                 "tag": run_capture(["git", "describe", "--tags", "--exact-match"], repo_root),
                 "branch": run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root),
-                "dirty": bool(run_capture(["git", "status", "--porcelain"], repo_root)),
+                "dirty": dirty, "source_sha256": digest,
             },
             "opensk": {
                 "git": opensk_dep.get("git", ""),
@@ -664,8 +693,6 @@ def write_checksums(dist_dir: Path, files: list[Path]) -> Path:
     sums_path = dist_dir / "SHA256SUMS.txt"
     rows = []
     for f in files:
-        if not f.is_file():
-            continue
         rows.append(f"{sha256_file(f)}  {f.name}")
     sums_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return sums_path
@@ -684,41 +711,42 @@ def main() -> int:
 
     release_files: list[Path] = []
     if args.manifest_only:
-        for name in (
-            "FIDOnt-CTAP23-arm64.utm.zip",
-            "FIDOnt-CTAP23-arm64.vmwarevm.zip",
-            "FIDOnt-CTAP23-arm64.ova",
-            "FIDOnt-CTAP23-arm64.qcow2.xz",
-            "FIDOnt-CTAP23-amd64.utm.zip",
-            "FIDOnt-CTAP23-amd64.vmwarevm.zip",
-            "FIDOnt-CTAP23-amd64.ova",
-            "FIDOnt-CTAP23-amd64.qcow2.xz",
-            "fidont-pi-bundle.tar.gz",
-            "fidont-tools.tar.gz",
-            "fidont_mds3_metadata.json",
-        ):
+        if not args.allow_missing_provenance and (dist_dir / RECEIPT).is_file():
+            for name in json.loads((dist_dir / RECEIPT).read_text()):
+                if name not in VM_SOURCES or not (dist_dir / name).is_file():
+                    raise RuntimeError(f"Missing or unexpected recorded VM package: {name}")
+        for name in sorted(set(VM_SOURCES) | BINARIES | BUNDLES | {METADATA}):
             p = dist_dir / name
             if p.is_file():
                 release_files.append(p)
     else:
-        for arch in ("arm64", "amd64"):
+        receipts = {}
+        for arch in TARGETS:
+            source = dist_dir / f"fidont-ctap23-{arch}.vmdk"
+            before = file_record(source)
+            qcow = dist_dir / f"fidont-ctap23-{arch}.qcow2"
+            qcow_record = file_record(qcow)
             print(f"==> Packaging {arch} UTM bundle...")
             utm_zip = build_utm_bundle(dist_dir, arch)
             print(f"==> Packaging {arch} VMware (.vmwarevm.zip) + OVA...")
             vmw_zip, ova = build_vmware_and_ova(dist_dir, arch)
             qcow2_xz = dist_dir / f"FIDOnt-CTAP23-{arch}.qcow2.xz"
+            check_record(source.name, before, file_record(dist_dir / f"FIDOnt-CTAP23-{arch}.vmwarevm" / source.name))
+            for package, disk, digest in ((ova, source, before), (vmw_zip, source, before), (utm_zip, qcow, qcow_record)):
+                receipts[package.name] = {**file_record(package), "source_image": {"name": disk.name, **digest}}
             release_files.extend([utm_zip, vmw_zip, ova, qcow2_xz])
+        (dist_dir / RECEIPT).write_text(json.dumps(receipts, indent=2) + "\n")
 
-        for extra_name in ("fidont-pi-bundle.tar.gz", "fidont-tools.tar.gz"):
-            extra_src = Path("/Users/jbradley/AntiGravity project") / extra_name
-            if extra_src.is_file():
+        for extra_name in sorted(BUNDLES):
+            extra_src = repo_root.parent / extra_name
+            if (dist_dir / extra_name).is_file():
+                release_files.append(dist_dir / extra_name)
+            elif extra_src.is_file():
                 dst_extra = dist_dir / extra_src.name
                 shutil.copy2(extra_src, dst_extra)
                 release_files.append(dst_extra)
-            elif (dist_dir / extra_name).is_file():
-                release_files.append(dist_dir / extra_name)
 
-        mds_file = repo_root / "metadata" / "fidont_mds3_metadata.json"
+        mds_file = repo_root / "metadata" / METADATA
         if mds_file.is_file():
             dst_mds = dist_dir / mds_file.name
             shutil.copy2(mds_file, dst_mds)

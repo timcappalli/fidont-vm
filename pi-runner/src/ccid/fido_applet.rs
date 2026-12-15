@@ -10,7 +10,7 @@
 
 use crate::ccid::apdu::{ApduAssembler, AssembledApdu, build_extended_capdu, ctap_iso7816, sw};
 use crate::ccid::ccid_proto::SmartCardCardHandler;
-use crate::control::{CcidSecurityPolicy, ControlState, UpDecision, UpMode};
+use crate::control::{CcidSecurityPolicy, ControlState, PresenceOwner, UpDecision, UpMode};
 use crate::env::PiEnv;
 use crate::scp::ScpSecurityDomain;
 use crate::scp::certs::{ScpProvisionedMaterial, ScpSuite};
@@ -18,6 +18,7 @@ use crate::scp::constants::{aid, ins};
 use opensk::Ctap;
 use opensk::ctap::data_formats::extract_map;
 use opensk::ctap::status_code::Ctap2StatusCode;
+use opensk::env::Env;
 use sk_cbor::cbor_int;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -32,6 +33,13 @@ enum SelectedApplet {
     Fido2,
 }
 
+struct PendingRequest {
+    id: u64,
+    label: String,
+    started: Instant,
+    response: Receiver<Vec<u8>>,
+}
+
 pub struct CtapSmartCardDispatcher {
     ctap: Arc<Mutex<Ctap<PiEnv>>>,
     control: Arc<ControlState>,
@@ -40,7 +48,7 @@ pub struct CtapSmartCardDispatcher {
     selected: SelectedApplet,
     fido_cmds_in_session: u32,
     was_powered_off: bool,
-    pending_async: Option<(String, Instant, Receiver<Vec<u8>>)>,
+    pending_async: Option<PendingRequest>,
 }
 
 impl CtapSmartCardDispatcher {
@@ -61,25 +69,72 @@ impl CtapSmartCardDispatcher {
         }
     }
 
-    fn current_keepalive_payload(&self) -> Vec<u8> {
-        if self.control.waiting_for_up.load(Ordering::Relaxed) {
-            vec![ctap_iso7816::KEEPALIVE_STATUS_UPNEEDED]
-        } else {
-            vec![ctap_iso7816::KEEPALIVE_STATUS_PROCESSING]
+    fn run_cbor(
+        ctap: &Mutex<Ctap<PiEnv>>,
+        control: &ControlState,
+        id: u64,
+        data: &[u8],
+    ) -> Vec<u8> {
+        // A queued CCID operation must be cancellable while HID owns CTAP.
+        let mut guard = loop {
+            if !control.ccid_active(id) {
+                return vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8];
+            }
+            match ctap.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    control.finish_ccid(id);
+                    return vec![Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE as u8];
+                }
+            }
+        };
+        if !control.ccid_active(id) {
+            return vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8];
+        }
+        guard.env().user_presence().owner = PresenceOwner::Ccid(id);
+        let response = guard.process_apdu_cbor(data);
+        guard.env().user_presence().owner = PresenceOwner::Hid;
+        control.finish_ccid(id);
+        // Publish before releasing CTAP even if the host has stopped polling.
+        control.publish_authenticator(&mut guard, None);
+        response
+    }
+
+    fn poll_request(&mut self, request: PendingRequest, timeout: Duration) -> (Vec<u8>, u16) {
+        match request.response.recv_timeout(timeout) {
+            Ok(resp) => {
+                self.finish_ctap_log(
+                    &request.label,
+                    &resp,
+                    request.started.elapsed().as_secs_f64() * 1000.0,
+                );
+                (resp, sw::SUCCESS)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let status = if self.control.waiting_for(PresenceOwner::Ccid(request.id)) {
+                    ctap_iso7816::KEEPALIVE_STATUS_UPNEEDED
+                } else {
+                    ctap_iso7816::KEEPALIVE_STATUS_PROCESSING
+                };
+                self.pending_async = Some(request);
+                (vec![status], sw::FIDO_KEEPALIVE_UP_NEEDED)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.control.finish_ccid(request.id);
+                (Vec::new(), sw::INTERNAL_ERROR)
+            }
         }
     }
 
     fn cancel_pending_async(&mut self) {
-        if let Some((_, _, rx)) = self.pending_async.take() {
-            self.control.cancel_up("CCID reset/select");
-            let _ = rx.recv();
-            self.control.clear_cancel_decision();
-            if let Ok(mut guard) = self.ctap.try_lock() {
-                let (cred, ps) = guard.env().read_persisted_algorithms();
-                self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
-            }
+        if let Some(request) = self.pending_async.take() {
+            self.control.finish_ccid(request.id);
+            // The session is gone. Allow a touch wait to unwind, but never
+            // hold USB reset indefinitely for work already past approval.
+            let _ = request.response.recv_timeout(Duration::from_millis(150));
         }
-        self.control.end_up_wait();
+        self.control.end_up_wait(PresenceOwner::CcidU2f);
     }
 
     fn reset_card_state(&mut self) {
@@ -235,51 +290,29 @@ impl CtapSmartCardDispatcher {
                 data.len()
             );
 
-            // Async / Keepalive polling mode (P1 & 0x80 != 0 per CTAP 2.3 Section 11.3.2)
+            self.cancel_pending_async();
+            let id = self.control.register_ccid();
+            let started = Instant::now();
             if (p1 & ctap_iso7816::P1_GETRESPONSE_SUPPORTED) != 0 {
-                if self.pending_async.is_some() {
-                    self.cancel_pending_async();
-                }
-                self.control.clear_cancel_decision();
-                let ctap_arc = self.ctap.clone();
-                let (tx, rx) = mpsc::channel();
-                let req_bytes = data;
+                let ctap = self.ctap.clone();
+                let control = self.control.clone();
+                let (tx, response) = mpsc::channel();
                 thread::spawn(move || {
-                    let resp = ctap_arc.lock().unwrap().process_apdu_cbor(&req_bytes);
-                    let _ = tx.send(resp);
+                    let _ = tx.send(Self::run_cbor(&ctap, &control, id, &data));
                 });
-                let started = Instant::now();
-                match rx.recv_timeout(Duration::from_millis(35)) {
-                    Ok(resp) => {
-                        self.control.clear_cancel_decision();
-                        if let Ok(mut guard) = self.ctap.try_lock() {
-                            let (cred, ps) = guard.env().read_persisted_algorithms();
-                            self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
-                        }
-                        self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
-                        return (resp, sw::SUCCESS);
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        let ka = self.current_keepalive_payload();
-                        self.pending_async = Some((label, started, rx));
-                        return (ka, sw::FIDO_KEEPALIVE_UP_NEEDED);
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return (Vec::new(), sw::INTERNAL_ERROR);
-                    }
-                }
+                return self.poll_request(
+                    PendingRequest {
+                        id,
+                        label,
+                        started,
+                        response,
+                    },
+                    Duration::from_millis(35),
+                );
             }
 
-            // Synchronous mode (P1 == 0x00)
-            let t0 = Instant::now();
-            let resp = {
-                let mut guard = self.ctap.lock().unwrap();
-                let r = guard.process_apdu_cbor(&data);
-                let (cred, ps) = guard.env().read_persisted_algorithms();
-                            self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
-                r
-            };
-            self.finish_ctap_log(&label, &resp, t0.elapsed().as_secs_f64() * 1000.0);
+            let resp = Self::run_cbor(&self.ctap, &self.control, id, &data);
+            self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
             return (resp, sw::SUCCESS);
         }
 
@@ -291,56 +324,18 @@ impl CtapSmartCardDispatcher {
             if p1 != ctap_iso7816::P1_POLL && p1 != ctap_iso7816::P1_CANCEL {
                 return (Vec::new(), sw::INCORRECT_P1P2);
             }
-            let Some((label, started, rx)) = self.pending_async.take() else {
+            let Some(request) = self.pending_async.take() else {
                 return (Vec::new(), sw::CONDITIONS_NOT_SATISFIED);
             };
-            if p1 == ctap_iso7816::P1_CANCEL {
-                self.control.cancel_up("NFCCTAP_GETRESPONSE P1=0x11");
-                match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(resp) => {
-                        self.control.clear_cancel_decision();
-                        if let Ok(mut guard) = self.ctap.try_lock() {
-                            let (cred, ps) = guard.env().read_persisted_algorithms();
-                            self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
-                        }
-                        self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
-                        return (resp, sw::SUCCESS);
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        // Never fabricate CTAP2_ERR_KEEPALIVE_CANCEL while the worker is still
-                        // executing (e.g. already past UP in keygen/store write): keep polling
-                        // until the worker finishes and reports its true outcome.
-                        let ka = self.current_keepalive_payload();
-                        self.pending_async = Some((label, started, rx));
-                        return (ka, sw::FIDO_KEEPALIVE_UP_NEEDED);
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        self.control.clear_cancel_decision();
-                        return (Vec::new(), sw::INTERNAL_ERROR);
-                    }
-                }
-            }
-            // The host already waited between polls. Do not add a second
-            // long wait to its interval, including for encrypted APDUs.
-            match rx.recv_timeout(Duration::ZERO) {
-                Ok(resp) => {
-                    self.control.clear_cancel_decision();
-                    if let Ok(mut guard) = self.ctap.try_lock() {
-                        let (cred, ps) = guard.env().read_persisted_algorithms();
-                        self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
-                    }
-                    self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
-                    return (resp, sw::SUCCESS);
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    let ka = self.current_keepalive_payload();
-                    self.pending_async = Some((label, started, rx));
-                    return (ka, sw::FIDO_KEEPALIVE_UP_NEEDED);
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return (Vec::new(), sw::INTERNAL_ERROR);
-                }
-            }
+            // Cancellation after approval may be too late. Always report the
+            // worker's actual outcome, retaining the receiver across keepalives.
+            let timeout = if p1 == ctap_iso7816::P1_CANCEL {
+                self.control.finish_ccid(request.id);
+                Duration::from_millis(250)
+            } else {
+                Duration::ZERO
+            };
+            return self.poll_request(request, timeout);
         }
 
         // 4c. Legacy CTAP1 / U2F Raw APDUs (CLA=0x00, INS=0x01|0x02|0x03)
@@ -349,29 +344,32 @@ impl CtapSmartCardDispatcher {
             if let Err(policy_sw) = self.enforce_fido_policy(was_secured, active_suite) {
                 return (Vec::new(), policy_sw);
             }
+            if self.pending_async.is_some() {
+                self.cancel_pending_async();
+            }
+            let owner = PresenceOwner::CcidU2f;
             let canonical_ext = build_extended_capdu(0x00, ins_byte, p1, p2, &data, true);
             let mut guard = self.ctap.lock().unwrap();
             if guard.u2f_needs_user_presence()
+                && self.control.waiting_for(owner)
                 && (self.control.up_mode() == UpMode::Auto
-                    || matches!(self.control.take_up_decision(), Some(UpDecision::Approve)))
+                    || matches!(
+                        self.control.take_up_decision(owner),
+                        Some(UpDecision::Approve)
+                    ))
             {
                 guard.u2f_grant_user_presence();
-                self.control.end_up_wait();
+                self.control.end_up_wait(owner);
             }
             let res = guard.process_ctap1_apdu(&canonical_ext);
             if guard.u2f_needs_user_presence() {
-                if !self.control.waiting_for_up.load(Ordering::Relaxed) {
-                    self.control.begin_up_wait();
-                }
-            } else if self.control.waiting_for_up.load(Ordering::Relaxed) {
-                self.control.end_up_wait();
+                self.control.begin_up_wait(owner);
+            } else {
+                self.control.end_up_wait(owner);
             }
+            self.control.publish_authenticator(&mut guard, None);
             return match res {
-                Ok(payload) => {
-                    let (cred, ps) = guard.env().read_persisted_algorithms();
-                            self.control.commit_algorithms(cred, ps, guard.env().snapshot(), guard.get_info().ok());
-                    (payload, sw::SUCCESS)
-                }
+                Ok(payload) => (payload, sw::SUCCESS),
                 Err(err_code) => (Vec::new(), u16::from(err_code)),
             };
         }
@@ -390,14 +388,24 @@ impl CtapSmartCardDispatcher {
 
 impl SmartCardCardHandler for CtapSmartCardDispatcher {
     fn power_on(&mut self) {
-        let power_cycled = self.was_powered_off;
-        self.was_powered_off = false;
-        self.reset_card_state();
-        if power_cycled {
-            if let Ok(mut guard) = self.ctap.lock() {
-                guard.rearm_reset_permission();
-            }
+        let _ = self.try_power_on();
+    }
+
+    fn try_power_on(&mut self) -> bool {
+        if self.was_powered_off {
+            // Return SLOT_BUSY instead of waiting behind an HID presence prompt.
+            let Ok(mut guard) = self.ctap.try_lock() else {
+                return false;
+            };
+            guard.rearm_reset_permission();
+            self.was_powered_off = false;
         }
+        self.reset_card_state();
+        true
+    }
+
+    fn abort(&mut self) {
+        self.cancel_pending_async();
     }
 
     fn power_off(&mut self) {

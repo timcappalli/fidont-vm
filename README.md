@@ -306,11 +306,13 @@ cd fidont-tools
 ## Building on Touchly2
 
 Run the persistent builder as the build user on Touchly2. Pass the new vendored
-Pi source archive explicitly. For example, to rebuild the saved v0.2.7 inputs:
+Pi source archive explicitly. Generate it with `pi-runner/package-bundle.sh`
+from the matching checkout. Older source archives without a file inventory
+must be rebuilt for this version of the builder.
 
 ```bash
 cd ~/fidont-builds
-bin/build-touchly2.sh inputs/fidont-pi-bundle-v027-src.tar.gz
+bin/build-touchly2.sh inputs/fidont-pi-bundle.tar.gz
 ```
 
 Each invocation retains its archive, extracted source and outputs under
@@ -337,10 +339,30 @@ Core CTAP 2.3 authenticator crates (`opensk`, `sk-cbor`, `ml-dsa`, `fn-dsa`) are
    sudo ./vm-builder/build-vm-image.sh --arch arm64 --out-dir ./dist
    sudo ./vm-builder/build-vm-image.sh --arch amd64 --out-dir ./dist
    ```
-3. **Package `.utm.zip`, `.vmwarevm.zip`, `.ova`, `.qcow2.xz`, and `SHA256SUMS.txt`**:
+3. **Package a release** using Python 3.11+ and VMware OVF Tool. Use the complete
+   Touchly2 run's `out/` directory as `dist/`, including the raw disks, binaries
+   and `BUILD_PROVENANCE.json`. The standalone image builder in step 2 creates
+   development disks without this provenance. To include offline archives,
+   build them using the same verified executables before packaging.
+
    ```bash
-   python3 ./vm-builder/package-all.py --dist-dir ./dist
+   bash pi-runner/package-bundle.sh --prebuilt-dir ./dist ./dist/fidont-pi-bundle.tar.gz
+   python3 vm-builder/package-all.py --dist-dir ./dist
    ```
+
+   Keep `PACKAGING_PROVENANCE.json` with the build inputs to rerun
+   `--manifest-only`. It records the source disk and output size and SHA-256
+   for each conversion. The packager also checks the disk inside each ZIP and
+   decompresses QCOW2.XZ to verify its contents. OVA verification relies on
+   the recorded OVF Tool conversion. Keep both provenance files in trusted
+   storage. The optional `--sign-key` signs the in-toto statement, including
+   each artifact's provenance. Distribute only the listed release files and
+   generated manifest, SBOM, statement, optional signature and checksums.
+
+   Release builds require hardened FN-DSA arithmetic with self-check enabled.
+   Use `--allow-missing-provenance` only for development. It marks the entire
+   manifest and each artifact unverified and disables signing. Run
+   `python3 vm-builder/test_release.py` for offline packaging tests.
 
 ---
 

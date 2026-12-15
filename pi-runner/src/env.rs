@@ -1,6 +1,6 @@
 //! Persistent file-backed `wasefire_store::Storage` and `opensk::env::Env` for Raspberry Pi 5.
 
-use crate::control::{AuthenticatorSnapshot, ControlState, UpDecision, UpMode};
+use crate::control::{AuthenticatorSnapshot, ControlState, PresenceOwner, UpDecision, UpMode};
 use crate::hid::SharedHid;
 use crate::vendor;
 use opensk::api::clock::Clock;
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wasefire_store::{BufferOptions, BufferStorage, Storage, StorageIndex, Store};
+use wasefire_store::{BufferOptions, BufferStorage, Storage, StorageIndex, Store, StoreUpdate};
 
 /// Matches `src/env.rs` (`OPENSK_FIRMWARE_VERSION`).
 pub const OPENSK_FIRMWARE_VERSION: u64 = 260;
@@ -136,6 +136,7 @@ pub struct PiUserPresence {
     control: Arc<ControlState>,
     hid: SharedHid,
     up_started: Option<Instant>,
+    pub(crate) owner: PresenceOwner,
 }
 
 impl PiUserPresence {
@@ -144,6 +145,7 @@ impl PiUserPresence {
             control,
             hid,
             up_started: None,
+            owner: PresenceOwner::Hid,
         }
     }
 }
@@ -151,7 +153,7 @@ impl PiUserPresence {
 impl UserPresence for PiUserPresence {
     fn check_init(&mut self) {
         self.up_started = Some(Instant::now());
-        self.control.begin_up_wait();
+        self.control.begin_up_wait(self.owner);
     }
 
     fn wait_with_timeout(
@@ -164,7 +166,7 @@ impl UserPresence for PiUserPresence {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(50) as u64);
 
         if self.control.up_mode() == UpMode::Auto {
-            let check_decision = || match self.control.take_up_decision() {
+            let check_decision = || match self.control.take_up_decision(self.owner) {
                 Some(UpDecision::Approve) => {
                     self.control.record_event("UP approved");
                     Some(Ok((Ok(()), RecvStatus::Timeout)))
@@ -222,7 +224,7 @@ impl UserPresence for PiUserPresence {
 
         // Interactive mode: poll both HID (for CTAPHID_CANCEL when connected) and ControlState (Web UI + GPIO).
         loop {
-            match self.control.take_up_decision() {
+            match self.control.take_up_decision(self.owner) {
                 Some(UpDecision::Approve) => {
                     self.control.record_event("UP approved");
                     return Ok((Ok(()), RecvStatus::Timeout));
@@ -265,7 +267,7 @@ impl UserPresence for PiUserPresence {
 
     fn check_complete(&mut self) {
         self.up_started = None;
-        self.control.end_up_wait();
+        self.control.end_up_wait(self.owner);
     }
 }
 
@@ -297,7 +299,7 @@ impl PiEnv {
 
         let customization = DEFAULT_CUSTOMIZATION; // max_msg_size = 16,384 B (matches MDS3 statement & fits ML-DSA-87 + CTAP2_ERR_REQUEST_TOO_LARGE tests)
 
-        let mut env = Self {
+        let env = Self {
             rng: SystemRng,
             user_presence: PiUserPresence::new(control.clone(), hid.clone()),
             store,
@@ -312,26 +314,29 @@ impl PiEnv {
         Ok(env)
     }
 
-    fn snapshot_store_bytes(&self) -> Vec<u8> {
-        let storage = self.store.storage();
-        let total_pages = storage.num_pages();
-        let mut out = Vec::with_capacity(total_pages * PAGE_SIZE);
-        for page in 0..total_pages {
-            if let Ok(slice) = storage.read_slice(StorageIndex { page, byte: 0 }, PAGE_SIZE) {
-                out.extend_from_slice(&slice);
-            }
-        }
-        out
+    /// OpenSK may perform several inserts and deletes per logical update. Only
+    /// the completed image is made visible, and only after a successful rename.
+    pub(crate) fn edit_image<T>(
+        &mut self,
+        edit: impl FnOnce(&mut StagedStore) -> CtapResult<T>,
+    ) -> CtapResult<T> {
+        let mut staged = StagedStore(self.store.clone());
+        let value = edit(&mut staged)?;
+        self.flush_image(&staged.0)
+            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        self.store = staged.0;
+        Ok(value)
     }
 
-    fn restore_store_bytes(&mut self, bytes: Vec<u8>) {
-        if bytes.is_empty() || bytes.len() % PAGE_SIZE != 0 {
-            return;
-        }
-        let storage = BufferStorage::new(bytes.into_boxed_slice(), buffer_options());
-        if let Ok(restored) = Store::new(storage) {
-            self.store = restored;
-        }
+    pub fn install_packed(
+        &mut self,
+        material: &crate::attestation::GeneratedPackedAttestation,
+    ) -> CtapResult<()> {
+        self.edit_image(|image| {
+            crate::attestation::apply_packed_attestation_to_persist(image, material)
+                .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+            crate::attestation::write_profile(image, material.config)
+        })
     }
 
     fn decode_alg_list(&self, key: usize) -> CtapResult<Vec<i64>> {
@@ -355,7 +360,42 @@ impl PiEnv {
         (cred, ps)
     }
 
-    fn flush_store(&mut self) -> std::io::Result<()> {
+    /// Stage both lists in one transaction. None preserves a key, Some(&[]) removes it.
+    /// The live store remains untouched until the complete image has been installed.
+    pub fn update_algorithms(
+        &mut self,
+        credential: Option<&[i64]>,
+        preview_sign: Option<&[i64]>,
+    ) -> CtapResult<()> {
+        let mut updates = Vec::with_capacity(2);
+        for (key, list) in [
+            (keys::DISABLED_CREDENTIAL_ALGORITHMS, credential),
+            (keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, preview_sign),
+        ] {
+            let Some(algs) = list else { continue };
+            updates.push(if algs.is_empty() {
+                StoreUpdate::Remove { key }
+            } else {
+                let value: Vec<u8> = algs.iter().flat_map(|alg| alg.to_le_bytes()).collect();
+                StoreUpdate::Insert { key, value }
+            });
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut candidate = self.store.clone();
+        candidate.transaction(&updates)?;
+        self.flush_image(&candidate)
+            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        self.store = candidate;
+        Ok(())
+    }
+
+    fn flush_store(&self) -> std::io::Result<()> {
+        self.flush_image(&self.store)
+    }
+
+    fn flush_image(&self, image: &Store<BufferStorage>) -> std::io::Result<()> {
         let Some(path) = &self.store_path else {
             return Ok(());
         };
@@ -384,7 +424,7 @@ impl PiEnv {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
             }
-            let storage = self.store.storage();
+            let storage = image.storage();
             let total_pages = storage.num_pages();
             for page in 0..total_pages {
                 let slice = storage
@@ -399,11 +439,20 @@ impl PiEnv {
             }
             file.sync_all()?;
         }
+        // The temporary file already has mode 0600. Rename is the commit point.
+        // A later error cannot be treated as a rollback of the installed image.
         fs::rename(&tmp_path, path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if let Err(err) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+                self.control.push_log(format!(
+                    "[store] Image installed but directory sync failed: {err}"
+                ));
+            }
         }
         Ok(())
     }
@@ -483,54 +532,64 @@ fn buffer_options() -> BufferOptions {
 }
 
 fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<BufferStorage> {
-    let bytes = match path {
-        Some(p) if p.exists() => {
-            let mut data = fs::read(p)?;
-            // Preserve valid existing store page counts (e.g. 32-page 128 KiB pre-provisioned stores)
-            // so wasefire-store's circular page headers remain intact.
-            if data.len() < 16 * PAGE_SIZE || data.len() % PAGE_SIZE != 0 {
-                eprintln!(
-                    "[fidont-pi] Store {} has invalid size {}; resizing to {}",
-                    p.display(),
-                    data.len(),
-                    STORE_BYTES
-                );
-                data.resize(STORE_BYTES, 0xff);
+    let bytes = match path.map(fs::read).transpose() {
+        Ok(Some(data)) => {
+            if !(16 * PAGE_SIZE..=STORE_BYTES).contains(&data.len()) || data.len() % PAGE_SIZE != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid flash image length {} (original preserved)",
+                        data.len()
+                    ),
+                ));
             }
             data.into_boxed_slice()
         }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => vec![0xff; STORE_BYTES].into_boxed_slice(),
     };
     Ok(BufferStorage::new(bytes, buffer_options()))
 }
 
+pub(crate) struct StagedStore(Store<BufferStorage>);
+
+impl Persist for StagedStore {
+    fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>> {
+        Ok(self.0.find(key)?)
+    }
+    fn insert(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
+        Ok(self.0.insert(key, value)?)
+    }
+    fn remove(&mut self, key: usize) -> CtapResult<()> {
+        Ok(self.0.remove(key)?)
+    }
+    fn iter(&self) -> CtapResult<PersistIter<'_>> {
+        Ok(Box::new(self.0.iter()?.map(|handle| Ok(handle?.get_key()))))
+    }
+}
+
 impl Persist for PiEnv {
+    fn reset(&mut self) -> CtapResult<()> {
+        self.edit_image(|image| {
+            image.reset()?;
+            if image.iter_credentials()?.next().is_some() || image.pin_hash()?.is_some() {
+                return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
+            }
+            Ok(())
+        })
+    }
+
     fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>> {
         Ok(self.store.find(key)?)
     }
 
     fn insert(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
-        let backup = self.store_path.as_ref().map(|_| self.snapshot_store_bytes());
-        self.store.insert(key, value)?;
-        if self.flush_store().is_err() {
-            if let Some(prev) = backup {
-                self.restore_store_bytes(prev);
-            }
-            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
-        }
-        Ok(())
+        self.edit_image(|image| image.insert(key, value))
     }
 
     fn remove(&mut self, key: usize) -> CtapResult<()> {
-        let backup = self.store_path.as_ref().map(|_| self.snapshot_store_bytes());
-        self.store.remove(key)?;
-        if self.flush_store().is_err() {
-            if let Some(prev) = backup {
-                self.restore_store_bytes(prev);
-            }
-            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
-        }
-        Ok(())
+        self.edit_image(|image| image.remove(key))
     }
 
     fn iter(&self) -> CtapResult<PersistIter<'_>> {
@@ -545,16 +604,7 @@ impl Persist for PiEnv {
     }
 
     fn set_disabled_credential_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
-        if algs.is_empty() {
-            self.remove(keys::DISABLED_CREDENTIAL_ALGORITHMS)?;
-        } else {
-            let mut buf = Vec::with_capacity(algs.len() * 8);
-            for &alg in algs {
-                buf.extend_from_slice(&alg.to_le_bytes());
-            }
-            self.insert(keys::DISABLED_CREDENTIAL_ALGORITHMS, &buf)?;
-        }
-        Ok(())
+        self.update_algorithms(Some(algs), None)
     }
 
     fn disabled_preview_sign_algorithms(&self) -> CtapResult<Vec<i64>> {
@@ -562,25 +612,7 @@ impl Persist for PiEnv {
     }
 
     fn set_disabled_preview_sign_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
-        if algs.is_empty() {
-            self.remove(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS)?;
-        } else {
-            let mut buf = Vec::with_capacity(algs.len() * 8);
-            for &alg in algs {
-                buf.extend_from_slice(&alg.to_le_bytes());
-            }
-            self.insert(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, &buf)?;
-        }
-        Ok(())
-    }
-}
-
-impl PiEnv {
-    /// Loads persisted disabled credential and `previewSign` algorithm lists from `store.bin`
-    /// into `ControlState` so the HTTP dashboard and live CTAP handler start in sync.
-    pub fn load_persisted_algorithms_into_control(&self) {
-        let (cred, ps) = self.read_persisted_algorithms();
-        self.control.sync_algorithms_from_store(cred, ps);
+        self.update_algorithms(None, Some(algs))
     }
 }
 
@@ -746,25 +778,26 @@ mod tests {
             batch_key: BatchKeyAlg::MlDsa87,
             cert_sig: CertSigAlg::P256,
         };
-        control.set_applied_packed_attestation(initial);
-
-        let mut ctap = opensk::Ctap::new(opensk::env::test::TestEnv::default());
-        control.update_get_info(ctap.get_info().unwrap());
-
-        let before_meta = control.mds3_metadata_json();
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut ctap = opensk::Ctap::new(PiEnv::new(None, hid, control.clone()).unwrap());
+        control.publish_authenticator(&mut ctap, Some(initial));
+        let before_meta = control.mds3_metadata_json().unwrap();
         control.request_packed_attestation(requested);
 
         // Before provisioning succeeds, applied config and metadata must stay on `initial`.
         assert_eq!(control.packed_attestation(), initial);
         assert_eq!(control.pending_packed_attestation(), Some(requested));
-        assert_eq!(control.mds3_metadata_json(), before_meta);
+        assert_eq!(control.mds3_metadata_json().unwrap(), before_meta);
 
         // After provisioning succeeds, promoting applied config updates metadata.
-        control.set_applied_packed_attestation(requested);
+        control.publish_authenticator(&mut ctap, Some(requested));
         control.clear_pending_packed_attestation(requested);
         assert_eq!(control.packed_attestation(), requested);
         assert_eq!(control.pending_packed_attestation(), None);
-        assert_ne!(control.mds3_metadata_json(), before_meta);
+        let after = control.mds3_metadata_json().unwrap();
+        assert!(before_meta.contains(initial.cert_sig.label()));
+        assert!(after.contains(requested.cert_sig.label()));
+        assert!(after.contains(requested.batch_key.label()));
     }
 
     #[test]
@@ -784,11 +817,13 @@ mod tests {
         assert_eq!(control.algorithms_json(), before_algs_json);
 
         // Commit the pending algorithm change atomically with snapshot + GetInfo.
-        let pending = control.pending_algorithms().unwrap();
-        let mut ctap = opensk::Ctap::new(opensk::env::test::TestEnv::default());
-        let info = ctap.get_info().ok();
-        control.commit_algorithms(pending.0.clone(), pending.1.clone(), AuthenticatorSnapshot::default(), info);
-        control.clear_pending_algorithms(&pending);
+        let (_, cred, ps) = control.take_algorithms((vec![], vec![])).unwrap();
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut ctap = opensk::Ctap::new(PiEnv::new(None, hid, control.clone()).unwrap());
+        ctap.env()
+            .update_algorithms(Some(&cred), Some(&ps))
+            .unwrap();
+        control.publish_authenticator(&mut ctap, None);
 
         assert!(!control.has_pending_algorithms());
         assert_eq!(control.disabled_cred_algs(), vec![-7]);

@@ -7,17 +7,12 @@ use opensk::ctap::data_formats::{
     extract_array, extract_byte_string, extract_integer, extract_map, extract_unsigned,
 };
 use opensk::ctap::status_code::{Ctap2StatusCode, CtapResult};
-use opensk::ctap::{cbor_read, cbor_write, Channel};
-use opensk::env::Env;
-use sk_cbor::{cbor_map_options, destructure_cbor_map, Value};
+use opensk::ctap::{Channel, cbor_read, cbor_write};
+use sk_cbor::{Value, cbor_map_options, destructure_cbor_map};
 
 const VENDOR_COMMAND_CONFIGURE: u8 = 0x40;
 
-pub fn process_vendor_command(
-    env: &mut PiEnv,
-    bytes: &[u8],
-    channel: Channel,
-) -> Option<Vec<u8>> {
+pub fn process_vendor_command(env: &mut PiEnv, bytes: &[u8], channel: Channel) -> Option<Vec<u8>> {
     if bytes.is_empty() || bytes[0] != VENDOR_COMMAND_CONFIGURE {
         return None;
     }
@@ -152,58 +147,56 @@ fn process_vendor_configure(
 ) -> CtapResult<VendorConfigureResponse> {
     opensk::ctap::check_user_presence(env, channel)?;
 
-    let attestation_id = params.attestation_id.unwrap_or(AttestationId::Batch);
-    let existing_attestation = env.persist().get_attestation(attestation_id)?;
-    let has_existing_attestation = existing_attestation.is_some();
-    let has_existing_aaguid = env
-        .persist()
-        .find(opensk::api::persist::keys::AAGUID)?
-        .is_some();
+    env.edit_image(|image| {
+        let attestation_id = params.attestation_id.unwrap_or(AttestationId::Batch);
+        let existing_attestation = image.get_attestation(attestation_id)?;
+        let has_existing_attestation = existing_attestation.is_some();
+        let has_existing_aaguid = image.find(opensk::api::persist::keys::AAGUID)?.is_some();
 
-    let mut response = VendorConfigureResponse {
-        cert_programmed: has_existing_attestation,
-        pkey_programmed: has_existing_attestation,
-        aaguid_programmed: has_existing_aaguid,
-    };
+        let mut response = VendorConfigureResponse {
+            cert_programmed: has_existing_attestation,
+            pkey_programmed: has_existing_attestation,
+            aaguid_programmed: has_existing_aaguid,
+        };
 
-    if let Some(data) = params.attestation_material {
-        if has_existing_attestation {
-            env.persist().set_attestation(attestation_id, None)?;
+        // A legacy sidecar cannot describe a replacement supplied outside the generator.
+        if attestation_id == AttestationId::Batch
+            && (params.attestation_material.is_some() || params.cert_append.is_some())
+        {
+            image.insert(crate::attestation::PACKED_PROFILE, &[])?;
         }
-        env.persist().set_attestation(attestation_id, Some(&data))?;
-        if attestation_id == AttestationId::Enterprise {
-            env.persist()
-                .insert(opensk::api::persist::keys::ENTERPRISE_ATTESTATION, &[])?;
+        if let Some(data) = params.attestation_material {
+            if has_existing_attestation {
+                image.set_attestation(attestation_id, None)?;
+            }
+            image.set_attestation(attestation_id, Some(&data))?;
+            if attestation_id == AttestationId::Enterprise {
+                image.insert(opensk::api::persist::keys::ENTERPRISE_ATTESTATION, &[])?;
+            }
+            response.cert_programmed = true;
+            response.pkey_programmed = true;
         }
-        response.cert_programmed = true;
-        response.pkey_programmed = true;
-    }
 
-    if let Some(extra_cert_bytes) = params.cert_append {
-        let mut current = env
-            .persist()
-            .read_attestation_certificate_for_id(attestation_id)?
-            .ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
-        current.extend_from_slice(&extra_cert_bytes);
-        env.persist()
-            .write_attestation_certificate_for_id(attestation_id, Some(&current))?;
-        response.cert_programmed = true;
-    }
+        if let Some(extra_cert_bytes) = params.cert_append {
+            let mut current = image
+                .read_attestation_certificate_for_id(attestation_id)?
+                .ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
+            current.extend_from_slice(&extra_cert_bytes);
+            image.write_attestation_certificate_for_id(attestation_id, Some(&current))?;
+            response.cert_programmed = true;
+        }
 
-    if let Some(aaguid_bytes) = params.aaguid {
-        env.persist().set_aaguid(&aaguid_bytes)?;
-        response.aaguid_programmed = true;
-    }
+        if let Some(aaguid_bytes) = params.aaguid {
+            image.set_aaguid(&aaguid_bytes)?;
+            response.aaguid_programmed = true;
+        }
 
-    if let Some(disabled_cred) = params.disabled_credential_algorithms {
-        env.persist()
-            .set_disabled_credential_algorithms(&disabled_cred)?;
-    }
-
-    if let Some(disabled_ps) = params.disabled_preview_sign_algorithms {
-        env.persist()
-            .set_disabled_preview_sign_algorithms(&disabled_ps)?;
-    }
-
-    Ok(response)
+        if let Some(algs) = params.disabled_credential_algorithms {
+            image.set_disabled_credential_algorithms(&algs)?;
+        }
+        if let Some(algs) = params.disabled_preview_sign_algorithms {
+            image.set_disabled_preview_sign_algorithms(&algs)?;
+        }
+        Ok(response)
+    })
 }

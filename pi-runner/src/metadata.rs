@@ -31,27 +31,52 @@ pub const ALL_CRED_ALGS: &[(i64, &str)] = &[
     (-257, "rsassa_pkcsv15_sha256_raw"),
 ];
 
-pub const ALL_PREVIEW_SIGN_ALGS: &[i64] = &[
-    -9, -7, -51, -35, -52, -36, -8, -300, -301, -302, -65539, -65540, -65541,
-];
+pub use opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS as ALL_PREVIEW_SIGN_ALGS;
 
-/// Returns `(disabled_credential_algorithms, disabled_preview_sign_algorithms)` for a named preset.
+/// Returns `(display_name, tier, family, group)` for a CTAP2 credential COSE algorithm.
+/// - `tier`: `"fido"` (FIDO Supported) vs `"experimental"` (FN-DSA, PQ/T Composite, Brainpool)
+/// - `family`: `"classical"` vs `"pq"`
+pub(crate) fn cred_alg_meta(alg: i64) -> (&'static str, &'static str, &'static str, &'static str) {
+    match alg {
+        -7 => ("ES256", "fido", "classical", "fido_classical"),
+        -35 => ("ES384", "fido", "classical", "fido_classical"),
+        -36 => ("ES512", "fido", "classical", "fido_classical"),
+        -47 => ("ES256K", "fido", "classical", "fido_classical"),
+        -8 => ("EdDSA (Ed25519)", "fido", "classical", "fido_classical"),
+        -53 => ("Ed448", "fido", "classical", "fido_classical"),
+        -257 => ("RS256", "fido", "classical", "fido_classical"),
+        -48 => ("ML-DSA-44", "fido", "pq", "fido_pq"),
+        -49 => ("ML-DSA-65", "fido", "pq", "fido_pq"),
+        -50 => ("ML-DSA-87", "fido", "pq", "fido_pq"),
+        -267 => ("ESB384 (Brainpool)", "experimental", "classical", "exp_classical"),
+        -268 => ("ESB512 (Brainpool)", "experimental", "classical", "exp_classical"),
+        -59 => ("FN-DSA-512", "experimental", "pq", "exp_pq"),
+        -60 => ("FN-DSA-1024", "experimental", "pq", "exp_pq"),
+        -56 => ("ML-DSA-65-ES384", "experimental", "pq", "exp_pq"),
+        -57 => ("ML-DSA-87-ES384", "experimental", "pq", "exp_pq"),
+        _ => ("Unknown", "experimental", "other", "other"),
+    }
+}
+
+/// Use the dashboard's classifications and OpenSK's actual supported algorithms.
 pub fn preset_disabled_algorithms(preset: &str) -> Option<(Vec<i64>, Vec<i64>)> {
-    let enabled_creds: &[i64] = match preset.trim().to_ascii_lowercase().as_str() {
-        "all" => return Some((Vec::new(), Vec::new())),
-        "classical" => &[-7, -35, -36, -47, -8, -53, -257],
-        "pq" | "mldsa" => &[-48, -49, -50],
-        "fido" | "fido_supported" => &[-7, -35, -36, -47, -8, -53, -257, -48, -49, -50],
-        "composite" => &[-56, -57],
-        "experimental" => &[-267, -268, -59, -60, -56, -57],
+    let keep: fn(i64) -> bool = match preset.trim().to_ascii_lowercase().as_str() {
+        "all" => |_| true,
+        "classical" => |a| cred_alg_meta(a).2 == "classical",
+        "pq" => |a| cred_alg_meta(a).2 == "pq",
+        "mldsa" => |a| matches!(a, -48 | -49 | -50),
+        "fido" | "standard" | "fido_supported" => |a| cred_alg_meta(a).1 == "fido",
+        "experimental" => |a| cred_alg_meta(a).1 == "experimental",
+        "composite" => |a| matches!(a, -56 | -57),
+        "es256" => |a| a == -7,
         _ => return None,
     };
-    let disabled_creds: Vec<i64> = ALL_CRED_ALGS
+    let disabled = opensk::ctap::SUPPORTED_CRED_PARAMS
         .iter()
-        .map(|(alg, _)| *alg)
-        .filter(|alg| !enabled_creds.contains(alg))
+        .map(|p| p.alg as i64)
+        .filter(|&a| !keep(a))
         .collect();
-    Some((disabled_creds, Vec::new()))
+    Some((disabled, Vec::new()))
 }
 
 fn json_escape(s: &str) -> String {
@@ -860,7 +885,10 @@ mod tests {
         assert!(json.contains("\"mldsa65_mldsa_raw\""));
         assert!(json.contains("\"mldsa87_mldsa_raw\""));
         assert!(!json.contains("\"secp256r1_ecdsa_sha256_raw\""));
-        assert!(!json.contains("\"fndsa512_fndsa_raw\""));
+        assert!(json.contains("\"fndsa512_fndsa_raw\""));
+        assert!(json.contains("\"fndsa1024_fndsa_raw\""));
+        assert!(json.contains("\"mldsa65_es384_raw\""));
+        assert!(json.contains("\"mldsa87_es384_raw\""));
         assert!(json.contains("\"attestationRootCertificates\""));
     }
 }

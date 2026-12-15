@@ -283,6 +283,7 @@ where
             accum.clear();
             engine.reset();
             let mut ep_enabled = false;
+            let mut abort_setup = None;
 
             loop {
                 if control.shutdown.load(Ordering::Relaxed) {
@@ -298,7 +299,7 @@ where
                 }
                 // Handle FunctionFS ep0 events (ENABLE/DISABLE/SETUP) without ever closing ep0
                 // on transient USB bus resets or host re-enumeration.
-                match process_ep0_events(&mut eps._ep0, &mut eps.ep_int) {
+                match process_ep0_events(&mut eps._ep0, &mut eps.ep_int, &mut abort_setup) {
                     Ep0Transition::Enabled => {
                         reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                         ep_enabled = true;
@@ -372,6 +373,7 @@ where
                             let mut link_broken = false;
                             let mut re_enabled_during_xfer = false;
                             let reply = if msg_type == PC_TO_RDR_XFR_BLOCK && slot == 0 {
+                                abort_setup = None;
                                 // Run XfrBlock on a scoped worker so synchronous (P1=0x00) CTAP2/CTAP1
                                 // operations waiting up to 30s for a physical GPIO / Web UI touch emit
                                 // periodic CCID Time Extension (bStatus=0x80) packets, drain ep0, and
@@ -389,20 +391,20 @@ where
                                         match rx.recv_timeout(Duration::from_millis(800)) {
                                             Ok(r) => break r,
                                             Err(RecvTimeoutError::Timeout) => {
-                                                match process_ep0_events(&mut eps._ep0, &mut eps.ep_int) {
+                                                match process_ep0_events(
+                                                    &mut eps._ep0,
+                                                    &mut eps.ep_int,
+                                                    &mut abort_setup,
+                                                ) {
                                                     Ep0Transition::Disabled => {
                                                         link_broken = true;
                                                         re_enabled_during_xfer = false;
-                                                        if control.waiting_for_up.load(Ordering::Relaxed) {
-                                                            control.cancel_up("CCID USB disabled/reset");
-                                                        }
+                                                        control.cancel_ccid("CCID USB disabled/reset");
                                                     }
                                                     Ep0Transition::Enabled => {
                                                         link_broken = true;
                                                         re_enabled_during_xfer = true;
-                                                        if control.waiting_for_up.load(Ordering::Relaxed) {
-                                                            control.cancel_up("CCID USB re-enabled");
-                                                        }
+                                                        control.cancel_ccid("CCID USB re-enabled");
                                                     }
                                                     Ep0Transition::None => {}
                                                 }
@@ -412,31 +414,20 @@ where
                                                 if let Ok(extra) = eps.ep_out.read(&mut rx_buf) {
                                                     if extra > 0 {
                                                         accum.extend_from_slice(&rx_buf[..extra]);
-                                                        if accum.len() >= 10
-                                                            && matches!(
-                                                                accum[0],
-                                                                PC_TO_RDR_ABORT
-                                                                    | PC_TO_RDR_ICC_POWER_OFF
-                                                            )
-                                                            && control
-                                                                .waiting_for_up
-                                                                .load(Ordering::Relaxed)
-                                                        {
-                                                            control.cancel_up(
-                                                                "CCID Abort/IccPowerOff",
-                                                            );
-                                                        }
                                                     }
+                                                }
+                                                if interrupts_transfer(
+                                                    &accum,
+                                                    slot,
+                                                    seq,
+                                                    abort_setup,
+                                                ) {
+                                                    control.cancel_ccid("CCID Abort/IccPowerOff");
                                                 }
                                                 let wtx = build_ccid_time_extension(slot, seq, 1);
                                                 if write_bulk_in(&mut eps.ep_in, &wtx).is_err() {
                                                     link_broken = true;
-                                                    if control
-                                                        .waiting_for_up
-                                                        .load(Ordering::Relaxed)
-                                                    {
-                                                        control.cancel_up("CCID USB disconnect");
-                                                    }
+                                                    control.cancel_ccid("CCID USB disconnect");
                                                 }
                                             }
                                             Err(RecvTimeoutError::Disconnected) => {
@@ -446,6 +437,10 @@ where
                                         }
                                     }
                                 })
+                            } else if msg_type == PC_TO_RDR_ABORT
+                                && abort_setup.take() != Some((slot, seq))
+                            {
+                                engine.reject_abort(slot, seq)
                             } else {
                                 engine.handle_ccid_message(&frame, &mut card_handler)
                             };
@@ -512,7 +507,19 @@ enum Ep0Transition {
 /// Reads all pending 12-byte `usb_functionfs_event` records from `ep0`, notifies `ep_int`
 /// on `ENABLE`, and responds to CCID class `SETUP` control requests so macOS/Windows PC/SC
 /// drivers never stall or reset the USB device.
-fn process_ep0_events(ep0: &mut File, ep_int: &mut File) -> Ep0Transition {
+fn interrupts_transfer(frame: &[u8], slot: u8, seq: u8, setup: Option<(u8, u8)>) -> bool {
+    frame.len() >= 10
+        && frame[1..5] == [0; 4]
+        && frame[5] == slot
+        && (frame[0] == PC_TO_RDR_ICC_POWER_OFF
+            || (frame[0] == PC_TO_RDR_ABORT && frame[6] == seq && setup == Some((slot, seq))))
+}
+
+fn process_ep0_events(
+    ep0: &mut File,
+    ep_int: &mut File,
+    abort_setup: &mut Option<(u8, u8)>,
+) -> Ep0Transition {
     let mut ev_buf = [0u8; FFS_EVENT_SIZE * 4];
     let mut transition = Ep0Transition::None;
     while let Ok(n) = ep0.read(&mut ev_buf) {
@@ -523,16 +530,21 @@ fn process_ep0_events(ep0: &mut File, ep_int: &mut File) -> Ep0Transition {
             let ev_type = chunk[8];
             match ev_type {
                 FFS_EVENT_ENABLE => {
+                    *abort_setup = None;
                     transition = Ep0Transition::Enabled;
                     let _ = ep_int.write(&RDR_TO_PC_NOTIFY_SLOT_CHANGE);
                 }
                 FFS_EVENT_DISABLE | FFS_EVENT_UNBIND => {
+                    *abort_setup = None;
                     transition = Ep0Transition::Disabled;
                 }
                 FFS_EVENT_SETUP => {
                     let bm_req_type = chunk[0];
                     let b_request = chunk[1];
                     let w_length = u16::from_le_bytes([chunk[6], chunk[7]]) as usize;
+                    if bm_req_type == 0x21 && b_request == 1 && w_length == 0 {
+                        *abort_setup = Some((chunk[2], chunk[3]));
+                    }
                     let is_in = (bm_req_type & 0x80) != 0;
                     if is_in {
                         // CCID class-specific IN requests:
@@ -610,6 +622,16 @@ mod tests {
         let s_len = u32::from_le_bytes(strings[4..8].try_into().unwrap()) as usize;
         assert_eq!(s_magic, FUNCTIONFS_STRINGS_MAGIC);
         assert_eq!(s_len, strings.len());
+    }
+
+    #[test]
+    fn abort_requires_matching_setup_slot_and_sequence() {
+        let frame = [PC_TO_RDR_ABORT, 0, 0, 0, 0, 0, 7, 0, 0, 0];
+        assert!(!interrupts_transfer(&frame, 0, 7, None));
+        assert!(!interrupts_transfer(&frame, 0, 7, Some((1, 7))));
+        assert!(!interrupts_transfer(&frame, 0, 8, Some((0, 7))));
+        assert!(!interrupts_transfer(&frame, 0, 7, Some((0, 8))));
+        assert!(interrupts_transfer(&frame, 0, 7, Some((0, 7))));
     }
 
     #[test]

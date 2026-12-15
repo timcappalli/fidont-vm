@@ -256,6 +256,13 @@ fn main() {
             .set_attestation(AttestationId::Batch, Some(&updated_att))
             .expect("Failed to write updated Batch attestation");
 
+        // Never let an existing Pi sidecar describe a replacement key/certificate.
+        // Nordic images have a separate layout and must not receive Pi profile keys.
+        if pages >= 16 {
+            store
+                .insert(fidont_pi::attestation::PACKED_PROFILE, &[])
+                .expect("Failed to invalidate old Pi attestation profile");
+        }
         let verify_batch = store
             .get_attestation(AttestationId::Batch)
             .unwrap()

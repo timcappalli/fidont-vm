@@ -1,12 +1,10 @@
 //! Standalone FIDOn't (OpenSK CTAP 2.3) authenticator daemon with Composite USB CTAPHID + CCID (`SCP11b` + Experimental `EXP-GP-KEM`).
 
-use fidont_pi::attestation::{
-    PackedAttestationConfig, apply_packed_attestation_to_persist, generate_packed_attestation,
-};
+use fidont_pi::attestation::{PackedAttestationConfig, generate_packed_attestation};
 use fidont_pi::ccid::fido_applet::CtapSmartCardDispatcher;
 use fidont_pi::ccid::usb_ffs::spawn_ccid_ffs_worker;
 use fidont_pi::control::{
-    CcidSecurityPolicy, ControlState, UpDecision, UpMode, build_info_json,
+    CcidSecurityPolicy, ControlState, PresenceOwner, UpDecision, UpMode, build_info_json,
 };
 use fidont_pi::env::PiEnv;
 use fidont_pi::gpio::{self, GpioConfig};
@@ -236,58 +234,32 @@ fn describe_ctaphid_init_frame(pkt: &[u8; 64]) -> Option<String> {
     }
 }
 
-/// Single authoritative persistence path for enabled/disabled algorithm configuration.
-/// Clears the pending request and atomically commits the updated `CommittedAuthenticatorState`
-/// ONLY after both credential and previewSign writes succeed; on failure, `committed` is never
-/// modified and the error is propagated.
+/// Publish the dashboard request only after the complete store image is committed.
 fn persist_pending_algorithms(
     ctap: &mut Ctap<PiEnv>,
     control: &ControlState,
 ) -> Result<(), String> {
-    let Some(requested) = control.pending_algorithms() else {
+    let Some((revision, cred, ps)) =
+        control.take_algorithms(ctap.env().read_persisted_algorithms())
+    else {
         return Ok(());
     };
-    let (cred_disabled, ps_disabled) = &requested;
-    let prev_cred = ctap.env().read_persisted_algorithms().0;
-
     let res = ctap
         .env()
-        .persist()
-        .set_disabled_credential_algorithms(cred_disabled)
-        .map_err(|e| format!("Failed to persist credential algorithms: {e:?}"))
-        .and_then(|()| {
-            ctap.env()
-                .persist()
-                .set_disabled_preview_sign_algorithms(ps_disabled)
-                .map_err(|e| {
-                    // Roll back credential algorithm write if previewSign write failed
-                    let _ = ctap
-                        .env()
-                        .persist()
-                        .set_disabled_credential_algorithms(&prev_cred);
-                    format!("Failed to persist previewSign algorithms: {e:?}")
-                })
-        });
+        .update_algorithms(Some(&cred), Some(&ps))
+        .map_err(|e| format!("Failed to persist algorithm configuration: {e:?}"));
 
-    control.clear_pending_algorithms(&requested);
-    match res {
-        Ok(()) => {
-            let (cred, ps) = ctap.env().read_persisted_algorithms();
-            let snap = ctap.env().snapshot();
-            let info = ctap.get_info().ok();
-            control.commit_algorithms(cred, ps, snap, info);
-            Ok(())
-        }
-        Err(err) => {
-            control.push_log(format!("[algorithms] {err}"));
-            Err(err)
-        }
+    match &res {
+        Ok(()) => control.publish_authenticator(ctap, None),
+        Err(err) => control.push_log(format!("[algorithms] {err}")),
     }
+    control.push_log(format!("[algorithms] revision {revision}: {res:?}"));
+    res
 }
 
 /// Single authoritative provisioning & persistence path for non-PQ packed attestation.
 /// Only promotes `cfg` to `applied_packed_attestation` (used by `/api/metadata` and `/api/attestation`)
-/// after key/certificate generation, OpenSK store persistence, AND sidecar config save all succeed.
+/// after the key, certificate and authoritative profile commit together.
 fn apply_pending_packed_attestation(
     ctap: &mut Ctap<PiEnv>,
     control: &ControlState,
@@ -305,18 +277,21 @@ fn apply_pending_packed_attestation(
             .map_err(|err| format!("Failed to read AAGUID from store: {err:?}"))?;
         let generated = generate_packed_attestation(cfg, &aaguid)
             .map_err(|err| format!("Failed to generate packed attestation: {err}"))?;
-        apply_packed_attestation_to_persist(ctap.env().persist(), &generated)
-            .map_err(|err| format!("Failed to persist packed attestation: {err}"))?;
-        cfg.save(store_path)?;
+        ctap.env()
+            .install_packed(&generated)
+            .map_err(|err| format!("Failed to persist packed attestation: {err:?}"))?;
+        if let Err(err) = cfg.save(store_path) {
+            control.push_log(format!(
+                "[attestation] Committed to store, compatibility export failed: {err}"
+            ));
+        }
         Ok(generated)
     })();
 
     control.clear_pending_packed_attestation(cfg);
     match result {
         Ok(generated) => {
-            let snap = ctap.env().snapshot();
-            let info = ctap.get_info().ok();
-            control.commit_packed_attestation(cfg, snap, info);
+            control.publish_authenticator(ctap, Some(cfg));
             control.push_log(format!(
                 "[attestation] Applied non-PQ packed attestation: batch={} / root+leaf={} (leaf={}B, root={}B)",
                 cfg.batch_key.label(),
@@ -365,21 +340,6 @@ fn main() {
     });
     let scp_material = Arc::new(ScpProvisionedMaterial::from_seeds(&scp_seeds));
     control.set_scp_trust_anchors_json(scp_material.trust_anchors_json());
-    control.set_applied_packed_attestation(
-        PackedAttestationConfig::load_or_default(&args.store_path),
-    );
-
-    let _http_handle = if let Some(addr) = args.http_addr.clone() {
-        match fidont_pi::control::spawn_http_server(addr, control.clone()) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                control.push_log(format!("[http] Warning: failed to start HTTP server: {e}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     let _gpio_handles = gpio::spawn_gpio_threads(
         GpioConfig {
@@ -397,31 +357,21 @@ fn main() {
     let store_path = args.store_path.clone();
     let hid_for_build = hid.clone();
     let ctrl_for_build = control.clone();
-    let build_ctap = move || {
+    let build_ctap = move || -> std::io::Result<Ctap<PiEnv>> {
         let env = PiEnv::new(
             Some(store_path.clone()),
             hid_for_build.clone(),
             ctrl_for_build.clone(),
-        )
-        .expect("failed to initialize PiEnv / persistent store");
-        env.load_persisted_algorithms_into_control();
-        let snap = env.snapshot();
+        )?;
         let mut ctap = Ctap::new(env);
-        let info = ctap.get_info().ok();
-        ctrl_for_build.commit_state_snapshot(snap, info);
-        ctap
+        let applied = PackedAttestationConfig::load_or_default(&store_path);
+        ctrl_for_build.publish_authenticator(&mut ctap, Some(applied));
+        Ok(ctap)
     };
 
-    let ctap_shared = Arc::new(Mutex::new(build_ctap()));
-
-    // Read-only metadata provider: never mutates persistent storage during GET /api/metadata.
-    {
-        let ctap_for_meta = ctap_shared.clone();
-        control.set_get_info_provider(move || {
-            let mut ctap = ctap_for_meta.try_lock().ok()?;
-            ctap.get_info().ok()
-        });
-    }
+    let ctap_shared = Arc::new(Mutex::new(
+        build_ctap().expect("failed to initialize persistent store"),
+    ));
 
     // Immediate non-blocking persistence hook for POST /api/algorithms: if CTAP is idle,
     // writes to flash synchronously and propagates any storage error to the HTTP caller.
@@ -454,6 +404,18 @@ fn main() {
             }
         });
     }
+
+    let _http_handle = if let Some(addr) = args.http_addr.clone() {
+        match fidont_pi::control::spawn_http_server(addr, control.clone()) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                control.push_log(format!("[http] Warning: failed to start HTTP server: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Spawn USB FunctionFS CCID smart-card worker (SCP11b + EXP-GP-KEM + FIDO2 AID A0000006472F0001)
     let _ccid_handle = args.ccid_ffs_dir.clone().map(|ffs_dir| {
@@ -493,19 +455,60 @@ fn main() {
             let _ = apply_pending_packed_attestation(&mut ctap, &control, &args.store_path);
         }
 
-        if control.factory_reset_requested.swap(false, Ordering::SeqCst) {
+        let reset_requested = {
+            let mut state = control.factory_reset.lock().unwrap();
+            let requested = *state == "requested";
+            if requested {
+                *state = "running";
+            }
+            requested
+        };
+        if reset_requested {
             let mut ctap = ctap_shared.lock().unwrap();
-            let _ = ctap.env().persist().reset();
-            *ctap = build_ctap();
-            control.push_log(
-                "[fidont-pi] Completed credential & PIN factory reset (certs & SCP keys preserved)",
-            );
+            let result = ctap
+                .env()
+                .persist()
+                .reset()
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|_| build_ctap().map_err(|e| e.to_string()))
+                .and_then(|fresh| {
+                    *ctap = fresh;
+                    let store = ctap.env().persist();
+                    match (store.pin_hash(), store.iter_credentials()) {
+                        (Ok(None), Ok(mut iter)) => iter
+                            .next()
+                            .is_none()
+                            .then_some(())
+                            .ok_or_else(|| "credentials remain".to_owned()),
+                        _ => Err("reset verification failed".into()),
+                    }
+                });
+            *control.factory_reset.lock().unwrap() = if result.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            };
+            control.record_event(&format!("Credential & PIN reset result: {result:?}"));
         }
 
         if control.cold_boot_requested.swap(false, Ordering::SeqCst) {
             control.push_log("[fidont-pi] Cold-booting OpenSK CTAP state (preserving flash store)");
-            *ctap_shared.lock().unwrap() = build_ctap();
+            {
+                let mut ctap = ctap_shared.lock().unwrap();
+                match build_ctap() {
+                    Ok(fresh) => *ctap = fresh,
+                    Err(e) => control.push_log(format!("Cold boot failed: {e}")),
+                }
+            }
             active_req_desc = None;
+        }
+
+        if let Some(owner) = control.u2f_wait()
+            && let Ok(mut ctap) = ctap_shared.try_lock()
+            && (!ctap.u2f_needs_user_presence()
+                || (matches!(owner, PresenceOwner::HidU2f(_)) && !hid.is_connected()))
+        {
+            control.end_up_wait(owner);
         }
 
         if !hid.is_connected() {
@@ -518,7 +521,11 @@ fn main() {
                             args.hid_device.display()
                         ));
                         control.cold_boot_requested.store(false, Ordering::SeqCst);
-                        *ctap_shared.lock().unwrap() = build_ctap();
+                        let mut ctap = ctap_shared.lock().unwrap();
+                        match build_ctap() {
+                            Ok(fresh) => *ctap = fresh,
+                            Err(e) => control.push_log(format!("Cold boot failed: {e}")),
+                        }
                     } else {
                         control.push_log(format!(
                             "[fidont-pi] Connected to {}",
@@ -530,16 +537,7 @@ fn main() {
                     control.hid_connected.store(true, Ordering::Relaxed);
                 }
                 Err(_) => {
-                    // In CCID-only USB profile, /dev/hidg0 does not exist; still service U2F UP grants if needed.
-                    if let Ok(mut ctap) = ctap_shared.try_lock() {
-                        if ctap.u2f_needs_user_presence()
-                            && (control.up_mode() == UpMode::Auto
-                                || matches!(control.take_up_decision(), Some(UpDecision::Approve)))
-                        {
-                            ctap.u2f_grant_user_presence();
-                            control.end_up_wait();
-                        }
-                    }
+                    // The CCID dispatcher owns its own U2F retries and touch decisions.
                     thread::sleep(Duration::from_millis(250));
                     continue;
                 }
@@ -558,29 +556,40 @@ fn main() {
 
         let mut packet = [0u8; 64];
         match hid.recv(&mut packet, 100) {
-            Ok(RecvStatus::Timeout) => {
-                let mut ctap = ctap_shared.lock().unwrap();
-                if ctap.u2f_needs_user_presence()
-                    && (control.up_mode() == UpMode::Auto
-                        || matches!(control.take_up_decision(), Some(UpDecision::Approve)))
-                {
-                    ctap.u2f_grant_user_presence();
-                }
-            }
+            Ok(RecvStatus::Timeout) => {}
             Ok(RecvStatus::Received(UsbEndpoint::MainHid)) => {
                 if let Some(desc) = describe_ctaphid_init_frame(&packet) {
                     active_req_desc = Some((desc, Instant::now()));
                 }
                 let mut first_resp: Option<[u8; 64]> = None;
-                let mut send_failed = false;
-
-                let snap_opt = {
+                {
                     let mut ctap = ctap_shared.lock().unwrap();
+                    let owner = PresenceOwner::HidU2f(packet[..4].try_into().unwrap());
+                    if packet[4] == 0x83
+                        && control.waiting_for(owner)
+                        && ctap.u2f_needs_user_presence()
+                        && (control.up_mode() == UpMode::Auto
+                            || matches!(control.take_up_decision(owner), Some(UpDecision::Approve)))
+                    {
+                        ctap.u2f_grant_user_presence();
+                        control.end_up_wait(owner);
+                    }
                     let out_packets: Vec<[u8; 64]> = hid.with_processing(
                         &packet,
                         &control.waiting_for_up,
                         || ctap.process_hid_packet(&packet, Transport::MainHid).collect(),
                     );
+                    if out_packets.first().is_some_and(|p| p[4] == 0x83) {
+                        if ctap.u2f_needs_user_presence() {
+                            control.begin_up_wait(owner);
+                        } else {
+                            control.end_up_wait(owner);
+                        }
+                    }
+                    // A transport write failure cannot undo an already executed command.
+                    if !out_packets.is_empty() {
+                        control.publish_authenticator(&mut ctap, None);
+                    }
                     for send_packet in out_packets {
                         if first_resp.is_none() {
                             first_resp = Some(send_packet);
@@ -592,17 +601,10 @@ fn main() {
                             .is_err()
                         {
                             control.push_log("[fidont-pi] HID send error; will reconnect");
-                            send_failed = true;
                             break;
                         }
                     }
-                    if !send_failed && first_resp.is_some() {
-                        let (cred, ps) = ctap.env().read_persisted_algorithms();
-                        Some((ctap.env().snapshot(), ctap.get_info().ok(), cred, ps))
-                    } else {
-                        None
-                    }
-                };
+                }
 
                 if let Some(resp0) = first_resp {
                     let elapsed_ms = active_req_desc
@@ -630,9 +632,6 @@ fn main() {
                             resp0[4]
                         ));
                     }
-                    if let Some((snap, info_opt, cred, ps)) = snap_opt {
-                        control.commit_algorithms(cred, ps, snap, info_opt);
-                    }
                 }
             }
             Err(_) => {
@@ -640,5 +639,317 @@ fn main() {
                 thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod algorithm_tests {
+    use super::*;
+    use fidont_pi::hid::MemoryHidTransport;
+    use opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS;
+    use std::fs;
+
+    fn open(path: &std::path::Path) -> (Ctap<PiEnv>, Arc<ControlState>) {
+        let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+        let hid = SharedHid::new(MemoryHidTransport::default());
+        let env = PiEnv::new(Some(path.to_owned()), hid, control.clone()).unwrap();
+        let mut ctap = Ctap::new(env);
+        control.publish_authenticator(&mut ctap, None);
+        (ctap, control)
+    }
+
+    fn advertised(ctap: &mut Ctap<PiEnv>) -> Vec<i64> {
+        ctap.get_info()
+            .unwrap()
+            .algorithms
+            .unwrap()
+            .iter()
+            .map(|p| p.alg as i64)
+            .collect()
+    }
+
+    #[test]
+    fn algorithm_pair_failure_preserves_file_dashboard_and_get_info() {
+        let dir = std::env::temp_dir().join(format!("fidont-alg-fail-{}", std::process::id()));
+        let path = dir.join("store.bin");
+        let (mut ctap, control) = open(&path);
+        let ps = SUPPORTED_PREVIEW_SIGN_ALGS[0];
+        control.set_disabled_algorithms("ps", vec![ps]).unwrap();
+        persist_pending_algorithms(&mut ctap, &control).unwrap();
+        let initial = advertised(&mut ctap);
+        assert!(initial.contains(&-7));
+        let dashboard = control.algorithms_json();
+        let metadata = control.mds3_metadata_json().unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        for block_flush in [false, true] {
+            // Reject an oversized second entry, then fail a valid pair at file write.
+            let blocker = path.with_extension("bin.tmp");
+            let next_ps = if block_flush {
+                fs::create_dir(&blocker).unwrap();
+                vec![]
+            } else {
+                vec![ps; 1024]
+            };
+            control
+                .set_disabled_algorithms("credential", vec![-7])
+                .unwrap();
+            control.set_disabled_algorithms("ps", next_ps).unwrap();
+            assert!(persist_pending_algorithms(&mut ctap, &control).is_err());
+            if block_flush {
+                fs::remove_dir(blocker).unwrap();
+            }
+            assert!(!control.has_pending_algorithms());
+            assert_eq!(control.algorithms_json(), dashboard);
+            assert_eq!(control.mds3_metadata_json().unwrap(), metadata);
+            assert_eq!(ctap.env().read_persisted_algorithms(), (vec![], vec![ps]));
+            assert_eq!(advertised(&mut ctap), initial);
+            assert!(
+                fs::read(&path).unwrap() == bytes,
+                "failed request rewrote store.bin"
+            );
+        }
+        drop(ctap);
+        let (mut reopened, restored) = open(&path);
+        assert_eq!(restored.algorithms_json(), dashboard);
+        assert_eq!(advertised(&mut reopened), initial);
+        assert_eq!(
+            reopened.env().read_persisted_algorithms(),
+            (vec![], vec![ps])
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn algorithm_pair_commit_restart_and_partial_updates() {
+        let dir = std::env::temp_dir().join(format!("fidont-alg-pair-{}", std::process::id()));
+        let path = dir.join("store.bin");
+        let (mut ctap, control) = open(&path);
+        let ps = SUPPORTED_PREVIEW_SIGN_ALGS[0];
+        control
+            .set_disabled_algorithms("credential", vec![-7])
+            .unwrap();
+        control.set_disabled_algorithms("ps", vec![ps]).unwrap();
+        persist_pending_algorithms(&mut ctap, &control).unwrap();
+        assert!(!advertised(&mut ctap).contains(&-7));
+        assert_eq!(control.disabled_cred_algs(), [-7]);
+        assert_eq!(control.disabled_ps_algs(), [ps]);
+        drop(ctap);
+
+        let (mut reopened, restored) = open(&path);
+        assert_eq!(restored.algorithms_json(), control.algorithms_json());
+        assert!(!advertised(&mut reopened).contains(&-7));
+        // VendorConfigure may omit either field or explicitly clear it.
+        reopened.env().update_algorithms(None, Some(&[])).unwrap();
+        assert_eq!(
+            reopened.env().read_persisted_algorithms(),
+            (vec![-7], vec![])
+        );
+        reopened.env().update_algorithms(Some(&[]), None).unwrap();
+        drop(reopened);
+        let (mut cleared, _) = open(&path);
+        assert_eq!(cleared.env().read_persisted_algorithms(), (vec![], vec![]));
+        assert!(advertised(&mut cleared).contains(&-7));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn dashboard_presets_publish_exact_wire_algorithms() {
+        use opensk::ctap::data_formats::{extract_array, extract_integer, extract_map};
+        use sk_cbor::{cbor_int, cbor_text};
+        let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+        let hid = SharedHid::new(MemoryHidTransport::default());
+        let mut ctap = Ctap::new(PiEnv::new(None, hid, control.clone()).unwrap());
+        control.publish_authenticator(&mut ctap, None);
+        for preset in [
+            "pq",
+            "classical",
+            "experimental",
+            "fido",
+            "es256",
+            "composite",
+            "all",
+        ] {
+            let previous = control.mds3_metadata_json().unwrap();
+            control
+                .apply_algorithm_preset("credential", preset)
+                .unwrap();
+            assert_eq!(control.mds3_metadata_json().unwrap(), previous);
+            persist_pending_algorithms(&mut ctap, &control).unwrap();
+
+            // Compare the published list directly with CBOR key 0x0A, including order.
+            let raw = ctap.process_apdu_cbor(&[0x04]);
+            assert_eq!(raw[0], 0);
+            let map = extract_map(opensk::ctap::cbor_read(&raw[1..]).unwrap()).unwrap();
+            let (_, algorithms) = map.into_iter().find(|(k, _)| *k == cbor_int!(10)).unwrap();
+            let wire: Vec<_> = extract_array(algorithms)
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    let (_, id) = extract_map(entry)
+                        .unwrap()
+                        .into_iter()
+                        .find(|(k, _)| *k == cbor_text!("alg"))
+                        .unwrap();
+                    extract_integer(id).unwrap()
+                })
+                .collect();
+            let json = control.mds3_metadata_json().unwrap();
+            let (_, embedded) = json.split_once("\"authenticatorGetInfo\":").unwrap();
+            let (_, list) = embedded.split_once("\"algorithms\": [").unwrap();
+            let (list, _) = list.split_once(']').unwrap();
+            let published: Vec<i64> = list
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("\"alg\": "))
+                .map(|id| id.parse().unwrap())
+                .collect();
+            assert_eq!(published, wire, "{preset}");
+            assert_eq!(published, advertised(&mut ctap));
+            assert_eq!(control.mds3_metadata_json().unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn failed_get_info_invalidates_metadata_until_next_successful_publication() {
+        use opensk::api::persist::keys;
+        let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+        let hid = SharedHid::new(MemoryHidTransport::default());
+        let mut ctap = Ctap::new(PiEnv::new(None, hid, control.clone()).unwrap());
+        assert!(control.mds3_metadata_json().is_none());
+        control.publish_authenticator(&mut ctap, None);
+        assert!(control.mds3_metadata_json().is_some());
+        // A malformed AAGUID causes OpenSK GetInfo to fail.
+        ctap.env().persist().insert(keys::AAGUID, &[1]).unwrap();
+        assert!(ctap.get_info().is_err());
+        control.publish_authenticator(&mut ctap, None);
+        assert!(control.committed_state().get_info.is_none());
+        assert!(control.mds3_metadata_json().is_none());
+        ctap.env().persist().set_aaguid(&[0x42; 16]).unwrap();
+        control.publish_authenticator(&mut ctap, None);
+        let state = control.committed_state();
+        assert_eq!(state.get_info.unwrap().aaguid, [0x42; 16]);
+        assert_eq!(
+            state.snapshot.aaguid,
+            "42424242-4242-4242-4242-424242424242"
+        );
+        assert!(
+            control
+                .mds3_metadata_json()
+                .unwrap()
+                .contains(&"42".repeat(16))
+        );
+    }
+}
+
+#[cfg(test)]
+mod persistence_regressions {
+    use super::*;
+    use fidont_pi::attestation::{BatchKeyAlg, CertSigAlg};
+    use fidont_pi::hid::MemoryHidTransport;
+    use opensk::api::persist::AttestationId;
+    use std::fs;
+    fn open(p: &std::path::Path) -> (Ctap<PiEnv>, Arc<ControlState>) {
+        let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+        let env = PiEnv::new(
+            Some(p.to_path_buf()),
+            SharedHid::new(MemoryHidTransport::default()),
+            control.clone(),
+        )
+        .unwrap();
+        let mut ctap = Ctap::new(env);
+        control.publish_authenticator(&mut ctap, Some(PackedAttestationConfig::load_or_default(p)));
+        (ctap, control)
+    }
+    #[test]
+    fn sidecar_failure_preserves_committed_profile() {
+        let dir = std::env::temp_dir().join(format!("review-a{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("store.bin");
+        let (mut ct, ctrl) = open(&p);
+        let old = PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P256,
+            cert_sig: CertSigAlg::P256,
+        };
+        let new = PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P521,
+            cert_sig: CertSigAlg::P384,
+        };
+        ctrl.request_packed_attestation(old);
+        apply_pending_packed_attestation(&mut ct, &ctrl, &p).unwrap();
+        let cert = ct
+            .env()
+            .persist()
+            .get_attestation(AttestationId::Batch)
+            .unwrap()
+            .unwrap()
+            .certificate;
+        fs::create_dir(dir.join("packed_attestation.json.tmp")).unwrap();
+        ctrl.request_packed_attestation(new);
+        apply_pending_packed_attestation(&mut ct, &ctrl, &p).unwrap();
+        let now = ct
+            .env()
+            .persist()
+            .get_attestation(AttestationId::Batch)
+            .unwrap()
+            .unwrap()
+            .certificate;
+        let (mut restarted, c) = open(&p);
+        let after = restarted
+            .env()
+            .persist()
+            .get_attestation(AttestationId::Batch)
+            .unwrap()
+            .unwrap()
+            .certificate;
+        assert!(cert != after && now == after && c.packed_attestation() == new);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn failed_reset_preserves_state_and_reopen_rejects_truncation() {
+        let dir = std::env::temp_dir().join(format!("review-b{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("store.bin");
+        let (mut ct, _) = open(&p);
+        ct.env().update_algorithms(Some(&[-7]), None).unwrap();
+        drop(ct);
+        let (mut ct, _) = open(&p);
+        let bytes = fs::read(&p).unwrap();
+        fs::create_dir(p.with_extension("bin.tmp")).unwrap();
+        assert!(ct.env().persist().reset().is_err());
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+        assert_eq!(ct.env().read_persisted_algorithms().0, vec![-7]);
+        fs::remove_dir(p.with_extension("bin.tmp")).unwrap();
+        ct.env().persist().reset().unwrap();
+        fs::write(&p, &bytes[..4096]).unwrap();
+        let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+        assert!(
+            PiEnv::new(
+                Some(p.clone()),
+                SharedHid::new(MemoryHidTransport::default()),
+                control
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&p).unwrap(), &bytes[..4096]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn vendor_update_survives_pending_toggle() {
+        let dir = std::env::temp_dir().join(format!("review-c{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("store.bin");
+        let (mut ct, ctrl) = open(&p);
+        ctrl.set_algorithm_enabled("credential", -7, false).unwrap();
+        let ps = opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS[0];
+        let resp = ct.process_apdu_cbor(&[0x40, 0xa1, 0x06, 0x81, 0x28]);
+        assert_eq!(resp[0], 0);
+        ctrl.publish_authenticator(&mut ct, None);
+        assert_eq!(ctrl.disabled_ps_algs(), vec![ps]);
+        persist_pending_algorithms(&mut ct, &ctrl).unwrap();
+        assert_eq!(ctrl.disabled_ps_algs(), vec![ps]);
+        assert_eq!(ct.env().read_persisted_algorithms().0, vec![-7]);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -45,8 +45,19 @@ Open `http://<pi5-ip>:8080/` in any browser on your LAN to:
 - Live-toggle between **Interactive** (button/web) and **Auto** (unattended conformance testing)
 - Trigger a **USB Power-Cycle** (unbinds/rebinds the UDC cleanly)
 
+Touch and Deny apply only to the current prompt. Wait for `waiting_for_up` in
+`/api/status` before sending a decision. Idle touches are discarded. A queued
+CCID operation reports processing while HID owns the prompt. Cancelling that
+operation or resetting the card leaves the HID prompt active. After approval,
+an operation may already be completing. Poll until the actual result arrives.
+
 Scriptable REST endpoints:
 - `GET /api/status`
+- `GET /api/metadata` returns MDS3 JSON from the same committed snapshot as the
+  dashboard. Add `?download=1` to download it. Pending configuration changes
+  stay private until applied. If OpenSK cannot produce GetInfo, metadata
+  returns HTTP 503 until the next successful snapshot. Encrypted GetInfo
+  fields can differ between CTAP calls because OpenSK generates fresh IVs.
 - `POST /api/touch`
 - `POST /api/deny`
 - `POST /api/mode?up=auto` or `POST /api/mode?up=interactive`

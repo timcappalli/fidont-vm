@@ -143,6 +143,47 @@ impl Default for PackedAttestationConfig {
     }
 }
 
+// Pi-only key in the persistent region of the pinned OpenSK layout.
+// 35 and 36 are algorithm lists. Reset preserves keys below 40.
+pub const PACKED_PROFILE: usize = 37;
+
+pub fn write_profile(
+    store: &mut impl Persist,
+    cfg: PackedAttestationConfig,
+) -> opensk::ctap::status_code::CtapResult<()> {
+    let cert = store
+        .get_attestation(AttestationId::Batch)?
+        .ok_or(opensk::ctap::status_code::Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+    let mut bytes = Sha256::digest(&cert.certificate).to_vec();
+    bytes.extend_from_slice(
+        format!("{}:{}", cfg.batch_key.as_str(), cfg.cert_sig.as_str()).as_bytes(),
+    );
+    store.insert(PACKED_PROFILE, &bytes)
+}
+
+/// Absent = legacy store. A changed certificate must not inherit a previous root.
+pub fn read_profile(store: &impl Persist) -> Result<Option<PackedAttestationConfig>, ()> {
+    let Some(bytes) = store.find(PACKED_PROFILE).map_err(|_| ())? else {
+        return Ok(None);
+    };
+    let (digest, profile) = bytes.split_at_checked(32).ok_or(())?;
+    let cert = store
+        .get_attestation(AttestationId::Batch)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if digest != &Sha256::digest(&cert.certificate)[..] {
+        return Err(());
+    }
+    let (batch, sig) = std::str::from_utf8(profile)
+        .map_err(|_| ())?
+        .split_once(':')
+        .ok_or(())?;
+    Ok(Some(PackedAttestationConfig {
+        batch_key: BatchKeyAlg::parse(batch).ok_or(())?,
+        cert_sig: CertSigAlg::parse(sig).ok_or(())?,
+    }))
+}
+
 impl PackedAttestationConfig {
     pub fn sidecar_path(store_path: &Path) -> PathBuf {
         let mut p = store_path.to_path_buf();

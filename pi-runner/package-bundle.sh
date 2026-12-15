@@ -3,6 +3,7 @@
 # and lightweight cross-platform attestation & management tools archive (fidont-tools.tar.gz).
 
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -119,7 +120,7 @@ BUNDLE_DIR="${STAGE_DIR}/fidont-pi-bundle"
 mkdir -p "${BUNDLE_DIR}/pi-runner"
 
 rsync -a \
-  --exclude 'target/' \
+  --exclude '/bin/' --exclude '__pycache__/' --exclude 'target/' \
   --exclude 'vendor/' \
   --exclude '.cargo/' \
   --exclude '.DS_Store' \
@@ -161,40 +162,16 @@ expected = {
     "rust_toolchain": tc.get("toolchain", {}).get("channel", ""),
     "cargo_lock_sha256": hashlib.sha256((pi_runner / "Cargo.lock").read_bytes()).hexdigest(),
 }
-for k, exp in expected.items():
-    act = prov.get(k, "")
-    if not act or act != exp:
-        raise SystemExit(f"ERROR: --prebuilt-dir provenance mismatch on {k}: {act!r} != {exp!r}")
-arts = prov.get("artifacts", {})
+sys.path.insert(0, str(pi_runner / "scripts"))
+from release_provenance import check_sources, check_record, file_record, verify_binary
+from release_provenance import source_digest, dirty_tree
+expected.update(source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
+check_sources(prov, expected)
 for fname in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64", "fidont-provision-store-linux-amd64"):
-    fp = prebuilt / fname
-    if not fp.is_file():
-        raise SystemExit(f"ERROR: Missing {fp} in --prebuilt-dir")
-    if fname in arts:
-        rec = arts[fname]
-        actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
-        actual_sz = fp.stat().st_size
-        if rec.get("sha256") != actual_sha or rec.get("size_bytes") != actual_sz:
-            raise SystemExit(f"ERROR: Prebuilt binary hash/size mismatch for {fname}")
-# Verify compiled fidont-pi-arm64 embeds the exact compiled build identity
-bin_bytes = (prebuilt / "fidont-pi-arm64").read_bytes()
-prefix = b"FIDONT_BUILD_IDENTITY={"
-idx = bin_bytes.find(prefix)
-if idx < 0:
-    raise SystemExit(f"ERROR: {prebuilt / 'fidont-pi-arm64'} missing compiled FIDONT_BUILD_IDENTITY marker")
-start = idx + len(b"FIDONT_BUILD_IDENTITY=")
-end = bin_bytes.find(b"\x00", start)
-ident = json.loads(bin_bytes[start:end if end > 0 else start + 512].decode("utf-8"))
-binfo = ident.get("build", {})
-for label, act, exp in (
-    ("version", ident.get("version", ""), expected["fidont_vm_version"]),
-    ("build.fidont_commit", binfo.get("fidont_commit", ""), expected["fidont_vm_commit"]),
-    ("build.opensk_commit", binfo.get("opensk_commit", ""), expected["opensk_commit"]),
-    ("build.rust_toolchain", binfo.get("rust_toolchain", ""), expected["rust_toolchain"]),
-    ("build.target", binfo.get("target", ""), "aarch64-unknown-linux-gnu"),
-):
-    if exp and act != exp:
-        raise SystemExit(f"ERROR: {prebuilt / 'fidont-pi-arm64'} compiled identity mismatch on {label}: {act!r} != {exp!r}")
+    check_record(fname, prov.get("artifacts", {}).get(fname), file_record(prebuilt / fname))
+identity = verify_binary(prebuilt / "fidont-pi-arm64", expected, "arm64")
+if prov.get("applications", {}).get("arm64") != identity:
+    raise SystemExit("Missing or inconsistent builder ARM64 application identity")
 PY
   install -m 0755 "${PREBUILT_DIR}/fidont-pi-arm64" "${BUNDLE_DIR}/bin/fidont-pi"
   install -m 0755 "${PREBUILT_DIR}/fidont-provision-store-linux-arm64" "${BUNDLE_DIR}/bin/fidont-provision-store-linux-arm64"
@@ -225,7 +202,7 @@ tc_toml = tomllib.loads(tc_path.read_text(encoding="utf-8")) if tc_path.is_file(
 lock_sha = hashlib.sha256((pi_runner / "Cargo.lock").read_bytes()).hexdigest()
 commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
 prov = {
-    "schema_version": 1,
+    "schema_version": 2,
     "bundle_kind": "release" if prebuilt_verified else "source",
     "prebuilt_binaries_verified": prebuilt_verified,
     "fidont_pi_arm64_sha256": hashlib.sha256(prebuilt_bin.read_bytes()).hexdigest() if prebuilt_bin.is_file() else "",
@@ -237,6 +214,15 @@ prov = {
     "target_arch": target_arch,
     "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
+sys.path.insert(0, str(pi_runner / "scripts"))
+from release_provenance import bundle_inventory, verify_binary
+from release_provenance import source_digest, dirty_tree, inventory_digest
+prov.update(source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
+prov["artifacts"] = bundle_inventory(out_path.parent)
+if inventory_digest(prov["artifacts"]) != prov["source_sha256"]:
+    raise SystemExit("Packaged sources differ from checkout")
+if prebuilt_verified:
+    prov["application"] = verify_binary(prebuilt_bin, prov, "arm64")
 out_path.write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
 PY
 
@@ -253,7 +239,7 @@ populate_tools_and_certs "${TOOLS_DIR}"
 if [[ -n "$PREBUILT_DIR" ]]; then
   for bf in fidont-provision-store-linux-arm64 fidont-provision-store-linux-amd64; do
     if [[ -f "${PREBUILT_DIR}/${bf}" ]]; then
-      install -m 0755 "${PREBUILT_DIR}/${bf}" "${TOOLS_DIR}/bin/${bf}"
+      install -m 0755 "${BUNDLE_DIR}/bin/${bf}" "${TOOLS_DIR}/bin/${bf}"
     fi
   done
 fi
@@ -265,7 +251,17 @@ if [[ -d "${SCRIPT_DIR}/bin" ]]; then
   done
 fi
 cp "${REPO_ROOT}/README.md" "${TOOLS_DIR}/README.md"
-cp "${BUNDLE_DIR}/BUILD_PROVENANCE.json" "${TOOLS_DIR}/BUILD_PROVENANCE.json"
+"${PYTHON_BIN}" - "${SCRIPT_DIR}" "${BUNDLE_DIR}" "${TOOLS_DIR}" <<'PYTHON'
+import json, pathlib, sys
+runner, bundle, tools = map(pathlib.Path, sys.argv[1:])
+sys.path.insert(0, str(runner / "scripts"))
+from release_provenance import bundle_inventory
+prov = json.loads((bundle / "BUILD_PROVENANCE.json").read_text())
+prov.pop("application", None)
+prov.pop("fidont_pi_arm64_sha256", None)
+prov.update(target_arch="multi", artifacts=bundle_inventory(tools))
+(tools / "BUILD_PROVENANCE.json").write_text(json.dumps(prov, indent=2) + "\n")
+PYTHON
 
 mkdir -p "$(dirname "$TOOLS_OUT_FILE")"
 COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$TOOLS_OUT_FILE" fidont-tools

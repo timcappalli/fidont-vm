@@ -8,8 +8,8 @@ extern crate alloc;
 
 use fidont_pi::ccid::apdu::{build_extended_capdu, build_short_capdu, ctap_iso7816, sw};
 use fidont_pi::ccid::ccid_proto::{
-    CcidEngine, PC_TO_RDR_ICC_POWER_OFF, PC_TO_RDR_ICC_POWER_ON, PC_TO_RDR_XFR_BLOCK,
-    build_pc_to_rdr,
+    CcidEngine, PC_TO_RDR_ABORT, PC_TO_RDR_ICC_POWER_OFF, PC_TO_RDR_ICC_POWER_ON,
+    PC_TO_RDR_XFR_BLOCK, build_pc_to_rdr,
 };
 use fidont_pi::ccid::fido_applet::CtapSmartCardDispatcher;
 use fidont_pi::control::{CcidSecurityPolicy, ControlState, UpMode};
@@ -41,6 +41,10 @@ struct TestRig {
 
 impl TestRig {
     fn new(up_mode: UpMode) -> Self {
+        Self::with_store(up_mode, None)
+    }
+
+    fn with_store(up_mode: UpMode, path: Option<PathBuf>) -> Self {
         let control = Arc::new(ControlState::new(
             up_mode,
             0,
@@ -48,7 +52,7 @@ impl TestRig {
             PathBuf::from("/bin/true"),
         ));
         let hid = SharedHid::new(MemoryHidTransport::default());
-        let env = PiEnv::new(None, hid, control.clone()).expect("PiEnv init");
+        let env = PiEnv::new(path, hid, control.clone()).expect("PiEnv init");
         let ctap = Arc::new(Mutex::new(Ctap::new(env)));
         let seeds = ScpKeySeeds::random();
         let mat = Arc::new(ScpProvisionedMaterial::from_seeds(&seeds));
@@ -801,24 +805,24 @@ fn test_fndsa_ccid_make_credential_and_assertion() {
     }
 }
 
+fn build_rk_make_cred(rp_id: &str, alg: i64) -> Vec<u8> {
+    let mut req = vec![0x01]; // authenticatorMakeCredential
+    opensk::ctap::cbor_write(
+        cbor_map! {
+            1 => cbor_bytes!(vec![0x33; 32]),
+            2 => cbor_map! { "id" => cbor_text!(rp_id) },
+            3 => cbor_map! { "id" => cbor_bytes!(b"cancel-user".to_vec()), "name" => cbor_text!("cancel") },
+            4 => cbor_array![ cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") } ],
+            7 => cbor_map! { "rk" => sk_cbor::cbor_true!() },
+        },
+        &mut req,
+    )
+    .unwrap();
+    req
+}
+
 #[test]
 fn test_ccid_cancel_never_creates_persistent_credential_after_reporting_cancel() {
-    let build_rk_make_cred = |rp_id: &str, alg: i64| {
-        let mut req = vec![0x01]; // authenticatorMakeCredential
-        opensk::ctap::cbor_write(
-            cbor_map! {
-                1 => cbor_bytes!(vec![0x33; 32]),
-                2 => cbor_map! { "id" => cbor_text!(rp_id) },
-                3 => cbor_map! { "id" => cbor_bytes!(b"cancel-user".to_vec()), "name" => cbor_text!("cancel") },
-                4 => cbor_array![ cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") } ],
-                7 => cbor_map! { "rk" => sk_cbor::cbor_true!() },
-            },
-            &mut req,
-        )
-        .unwrap();
-        req
-    };
-
     let mut rig = TestRig::new(UpMode::Auto);
     rig.power_on();
     assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
@@ -893,6 +897,13 @@ fn test_ccid_cancel_never_creates_persistent_credential_after_reporting_cancel()
     r2.extend_from_slice(&s2.to_be_bytes());
     let (mut resp2, mut isw2) = chan.unwrap_response_apdu(&r2).unwrap();
     if isw2 == sw::FIDO_KEEPALIVE_UP_NEEDED {
+        // A connected memory HID enforces a minimum 50 ms Auto-UP delay,
+        // longer than the initial 35 ms CCID wait. Wait for actual approval.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while rig.control.waiting_for_up.load(Ordering::Relaxed) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let cancel2 = chan.wrap_command_apdu(
             0x80,
             ins::NFCCTAP_GETRESPONSE,
@@ -934,4 +945,230 @@ fn test_ccid_cancel_never_creates_persistent_credential_after_reporting_cancel()
     // Verify a subsequent MakeCredential is NOT poisoned by the prior post-UP cancel.
     let followup = rig.send_encrypted_ctap(&mut chan, &build_make_cred("after-cancel.fidont.test", -7));
     assert_eq!(followup[0], 0x00, "Follow-up MakeCredential must not be poisoned by prior cancel");
+}
+
+fn start_hid_selection(rig: &TestRig) -> std::thread::JoinHandle<u8> {
+    // Hold the shared CTAP instance in a real HID authenticatorSelection.
+    let ctap = rig.ctap.clone();
+    let hid = std::thread::spawn(move || {
+        let mut ctap = ctap.lock().unwrap();
+        let mut packet = [0u8; 64];
+        packet[..4].fill(0xff);
+        packet[4] = 0x86;
+        packet[6] = 8;
+        let init = ctap
+            .process_hid_packet(&packet, Transport::MainHid)
+            .next()
+            .unwrap();
+        packet[..4].copy_from_slice(&init[15..19]);
+        packet[4] = 0x90;
+        packet[6] = 1;
+        packet[7] = 0x0b;
+        ctap.process_hid_packet(&packet, Transport::MainHid)
+            .next()
+            .unwrap()[7]
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !rig.control.waiting_for_up.load(Ordering::Relaxed) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    hid
+}
+
+fn resident_request(rp: &str) -> Vec<u8> {
+    build_extended_capdu(
+        0x80,
+        ins::NFCCTAP_MSG,
+        ctap_iso7816::P1_GETRESPONSE_SUPPORTED,
+        0,
+        &build_rk_make_cred(rp, -7),
+        true,
+    )
+}
+
+fn get_response(p1: u8) -> Vec<u8> {
+    build_extended_capdu(0x80, ins::NFCCTAP_GETRESPONSE, p1, 0, &[], true)
+}
+
+fn wait_for_ccid_touch(rig: &mut TestRig, mut response: (Vec<u8>, u16)) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (body, status) = response;
+        assert_eq!(status, sw::FIDO_KEEPALIVE_UP_NEEDED);
+        if body == [ctap_iso7816::KEEPALIVE_STATUS_UPNEEDED] {
+            break;
+        }
+        assert_eq!(body, [ctap_iso7816::KEEPALIVE_STATUS_PROCESSING]);
+        assert!(std::time::Instant::now() < deadline, "CCID never requested touch");
+        std::thread::sleep(Duration::from_millis(2));
+        response = rig.xfr_apdu(&get_response(ctap_iso7816::P1_POLL));
+    }
+}
+
+fn poll_until_complete(rig: &mut TestRig, first_p1: u8) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut p1 = first_p1;
+    loop {
+        let (body, status) = rig.xfr_apdu(&get_response(p1));
+        if status == sw::SUCCESS {
+            return body;
+        }
+        assert_eq!(status, sw::FIDO_KEEPALIVE_UP_NEEDED);
+        assert!(std::time::Instant::now() < deadline, "CCID did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+        p1 = ctap_iso7816::P1_POLL;
+    }
+}
+
+#[test]
+fn ccid_cancellation_and_resets_leave_hid_touch_owned_by_hid() {
+    let dir = std::env::temp_dir().join(format!("fidont-ownership-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let mut rig = TestRig::with_store(UpMode::Interactive, Some(path.clone()));
+    rig.power_on();
+    assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+
+    let hid = start_hid_selection(&rig);
+    assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+    assert!(rig.control.waiting_for_up.load(Ordering::Relaxed));
+
+    let request = resident_request("queued.fidont.test");
+    for action in ["cancel", "abort", "power-off"] {
+        assert_eq!(
+            rig.xfr_apdu(&request),
+            (
+                vec![ctap_iso7816::KEEPALIVE_STATUS_PROCESSING],
+                sw::FIDO_KEEPALIVE_UP_NEEDED
+            ),
+            "queued CCID must not claim HID's touch prompt",
+        );
+        match action {
+            "cancel" => {
+                assert_eq!(
+                    poll_until_complete(&mut rig, ctap_iso7816::P1_CANCEL),
+                    vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8]
+                );
+            }
+            "abort" => {
+                let abort = build_pc_to_rdr(PC_TO_RDR_ABORT, 0, rig.seq, 0, &[]);
+                rig.engine.handle_ccid_message(&abort, &mut rig.dispatcher);
+            }
+            _ => rig.power_off(),
+        }
+        assert!(rig.control.waiting_for_up.load(Ordering::Relaxed));
+        assert!(!hid.is_finished());
+    }
+    rig.control.approve_up("test HID touch");
+    assert_eq!(hid.join().unwrap(), 0);
+    assert!(!rig.control.waiting_for_up.load(Ordering::Relaxed));
+    assert_eq!(rig.ctap.lock().unwrap().env().snapshot().resident_keys, 0);
+    drop(rig);
+    let reopened = TestRig::with_store(UpMode::Auto, Some(path.clone()));
+    assert_eq!(
+        reopened.ctap.lock().unwrap().env().snapshot().resident_keys,
+        0
+    );
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn ccid_handoff_requires_fresh_touch_and_cancel_preserves_previous_credential() {
+    let dir = std::env::temp_dir().join(format!("fidont-handoff-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let mut rig = TestRig::with_store(UpMode::Interactive, Some(path.clone()));
+    rig.power_on();
+    assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+
+    let rp = "approved.fidont.test";
+    let hid = start_hid_selection(&rig);
+    assert_eq!(
+        rig.xfr_apdu(&resident_request(rp)),
+        (
+            vec![ctap_iso7816::KEEPALIVE_STATUS_PROCESSING],
+            sw::FIDO_KEEPALIVE_UP_NEEDED
+        )
+    );
+    rig.control.approve_up("HID only");
+    assert_eq!(hid.join().unwrap(), 0);
+
+    // The queued registration must ask for its own touch before it can succeed.
+    let response = rig.xfr_apdu(&get_response(ctap_iso7816::P1_POLL));
+    wait_for_ccid_touch(&mut rig, response);
+    rig.control.approve_up("CCID only");
+    let created = poll_until_complete(&mut rig, ctap_iso7816::P1_POLL);
+    assert_eq!(created[0], 0);
+    let id = extract_cred_id(&created[1..]);
+    let committed = rig.control.committed_state();
+    assert_eq!(committed.snapshot.resident_keys, 1);
+    let remaining = committed.get_info.unwrap().remaining_discoverable_credentials;
+    assert_eq!(
+        remaining,
+        rig.ctap.lock().unwrap().get_info().unwrap().remaining_discoverable_credentials
+    );
+    let metadata = rig.control.mds3_metadata_json().unwrap();
+    assert!(metadata.contains(&format!(
+        "\"remainingDiscoverableCredentials\": {}",
+        remaining.unwrap()
+    )));
+
+    // Cancel a second registration while CCID owns the prompt.
+    let response = rig.xfr_apdu(&resident_request("cancelled.fidont.test"));
+    wait_for_ccid_touch(&mut rig, response);
+    assert_eq!(
+        poll_until_complete(&mut rig, ctap_iso7816::P1_CANCEL),
+        [Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8]
+    );
+    assert!(!rig.control.waiting_for_up.load(Ordering::Relaxed));
+    assert_eq!(rig.control.committed_state().snapshot.resident_keys, 1);
+    drop(rig);
+
+    // Check identity as well as count after a fresh load of the file.
+    let mut reopened = TestRig::with_store(UpMode::Auto, Some(path.clone()));
+    assert_eq!(
+        reopened.ctap.lock().unwrap().env().snapshot().resident_keys,
+        1
+    );
+    reopened.power_on();
+    assert_eq!(reopened.select_aid(aid::FIDO2).1, sw::SUCCESS);
+    let mut chan = reopened.open_scp(ScpSuite::Scp11bP256, tlv::KEY_LEN_AES128, None);
+    let assertion = reopened.send_encrypted_ctap(&mut chan, &build_get_assertion(rp, &id));
+    assert_eq!(assertion[0], 0);
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn power_cycle_busy_during_hid_prompt() {
+    let mut rig = TestRig::new(UpMode::Interactive);
+    rig.power_on();
+    rig.power_off();
+    let hid = start_hid_selection(&rig);
+    let frame = build_pc_to_rdr(PC_TO_RDR_ICC_POWER_ON, 0, 3, 0, &[]);
+    let start = std::time::Instant::now();
+    let reply = rig.engine.handle_ccid_message(&frame, &mut rig.dispatcher);
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert_eq!(reply[8], 0xe0);
+    rig.control.approve_up("test HID");
+    assert_eq!(hid.join().unwrap(), 0);
+    rig.power_on();
+}
+#[test]
+fn stale_abort_preserves_touch() {
+    let mut rig = TestRig::new(UpMode::Interactive);
+    rig.power_on();
+    rig.select_aid(aid::FIDO2);
+    let result = rig.xfr_apdu(&resident_request("abort-check.test"));
+    wait_for_ccid_touch(&mut rig, result);
+    let seq = rig.seq;
+    let abort = build_pc_to_rdr(PC_TO_RDR_ABORT, 0, seq.wrapping_sub(1), 0, &[]);
+    let reply = rig.engine.handle_ccid_message(&abort, &mut rig.dispatcher);
+    assert_eq!(reply[7] & 0x40, 0x40);
+    assert!(rig.control.waiting_for_up.load(Ordering::Relaxed));
+    rig.power_off();
 }

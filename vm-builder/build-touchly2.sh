@@ -8,6 +8,7 @@ deploy=false
 images=true
 native_only=false
 allow_unverified_base=false
+base_verified=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --deploy) deploy=true ;;
@@ -30,7 +31,10 @@ if $images; then
   done
   if [[ -f "$root/inputs/BASE_IMAGES.sha256" ]]; then
     echo "==> Verifying base VM image checksums against $root/inputs/BASE_IMAGES.sha256..."
-    (cd "$root/inputs" && sha256sum -c BASE_IMAGES.sha256)
+    for arch in arm64 amd64; do
+      (cd "$root/inputs" && grep -E "^[0-9a-fA-F]{64} [ *](\./)?fidont-ctap23-${arch}\.qcow2$" BASE_IMAGES.sha256 | sha256sum -c -)
+    done
+    base_verified=true
   elif ! $allow_unverified_base; then
     echo "ERROR: Missing $root/inputs/BASE_IMAGES.sha256 (required for release builds; pass --allow-unverified-base for dev)." >&2
     exit 1
@@ -44,6 +48,7 @@ mkdir "$run/source" "$out"
 cp "$1" "$run/source.tar.gz"
 tar -C "$run/source" -xzf "$run/source.tar.gz"
 cd "$run/source/fidont-pi-bundle/pi-runner"
+export PYTHONDONTWRITEBYTECODE=1
 export CARGO_TARGET_DIR="$root/cache"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
 exec 9>"$root/build.lock"
@@ -64,14 +69,29 @@ expected = {
     "rust_toolchain": tc.get("toolchain", {}).get("channel", ""),
     "cargo_lock_sha256": hashlib.sha256((pi_runner / "Cargo.lock").read_bytes()).hexdigest(),
 }
-if prov_path.is_file():
-    prov = json.loads(prov_path.read_text(encoding="utf-8"))
-    for k, exp in expected.items():
-        act = prov.get(k, "")
-        if exp and act != exp:
-            raise SystemExit(f"ERROR: Incoming BUILD_PROVENANCE.json mismatch on {k}: {act!r} != extracted {exp!r}")
-    if not prov.get("fidont_vm_commit"):
-        raise SystemExit("ERROR: Incoming BUILD_PROVENANCE.json missing fidont_vm_commit")
+if not prov_path.is_file():
+    raise SystemExit("Missing source BUILD_PROVENANCE.json")
+prov = json.loads(prov_path.read_text(encoding="utf-8"))
+for k, exp in expected.items():
+    if not exp or prov.get(k) != exp:
+        raise SystemExit(f"ERROR: Incoming BUILD_PROVENANCE.json mismatch on {k}")
+if not prov.get("fidont_vm_commit"):
+    raise SystemExit("ERROR: Incoming BUILD_PROVENANCE.json missing fidont_vm_commit")
+inventory = {}
+for f in prov_path.parent.rglob("*"):
+    if f.is_symlink():
+        raise SystemExit(f"Unexpected link in source bundle: {f}")
+    if f.is_file() and f != prov_path:
+        with f.open("rb") as stream:
+            inventory[f.relative_to(prov_path.parent).as_posix()] = {
+                "size_bytes": f.stat().st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()
+            }
+sys.path.insert(0, str(pi_runner / "scripts"))
+from release_provenance import inventory_digest
+if inventory_digest(inventory) != prov.get("source_sha256") or type(prov.get("source_dirty")) is not bool:
+    raise SystemExit("Missing or inconsistent source identity")
+if inventory != prov.get("artifacts"):
+    raise SystemExit("Source bundle inventory does not match BUILD_PROVENANCE.json")
 PY
 
 EXPECTED_VERSION=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')
@@ -102,36 +122,18 @@ import json, pathlib, subprocess, sys
 out_dir, exp_ver, exp_fc, exp_oc, exp_tc = sys.argv[1:6]
 out_path = pathlib.Path(out_dir)
 
-def verify_identity(label: str, info: dict, exp_target: str):
-    assert info.get("version") == exp_ver, f"{label}: version {info.get('version')!r} != {exp_ver!r}"
-    b = info.get("build", {})
-    if exp_fc:
-        assert b.get("fidont_commit") == exp_fc, f"{label}: fidont_commit {b.get('fidont_commit')!r} != {exp_fc!r}"
-    if exp_oc:
-        assert b.get("opensk_commit") == exp_oc, f"{label}: opensk_commit {b.get('opensk_commit')!r} != {exp_oc!r}"
-    if exp_tc:
-        assert b.get("rust_toolchain") == exp_tc, f"{label}: rust_toolchain {b.get('rust_toolchain')!r} != {exp_tc!r}"
-    assert b.get("target") == exp_target, f"{label}: target {b.get('target')!r} != {exp_target!r}"
-
-def extract_marker(path: pathlib.Path) -> dict:
-    data = path.read_bytes()
-    prefix = b"FIDONT_BUILD_IDENTITY={"
-    idx = data.find(prefix)
-    if idx < 0:
-        raise SystemExit(f"ERROR: {path.name} missing compiled FIDONT_BUILD_IDENTITY marker")
-    start = idx + len(b"FIDONT_BUILD_IDENTITY=")
-    end = data.find(b"\x00", start)
-    raw = data[start:end if end > 0 else start + 512]
-    return json.loads(raw.decode("utf-8"))
-
+sys.path.insert(0, str(pathlib.Path.cwd() / "scripts"))
+from release_provenance import verify_binary, source_digest
+expected = dict(source_sha256=source_digest(pathlib.Path.cwd().parent), fidont_vm_version=exp_ver, fidont_vm_commit=exp_fc,
+                opensk_commit=exp_oc, rust_toolchain=exp_tc)
 arm64_bin = out_path / "fidont-pi-arm64"
-cli_out = subprocess.run([str(arm64_bin), "--build-info"], capture_output=True, text=True, check=True).stdout.strip()
-verify_identity("fidont-pi-arm64 (--build-info)", json.loads(cli_out), "aarch64-unknown-linux-gnu")
-verify_identity("fidont-pi-arm64 (marker)", extract_marker(arm64_bin), "aarch64-unknown-linux-gnu")
-
+identity = verify_binary(arm64_bin, expected, "arm64")
+cli = subprocess.check_output([str(arm64_bin), "--build-info"], text=True)
+if json.loads(cli) != identity:
+    raise SystemExit("ARM64 --build-info differs from compiled marker")
 amd64_bin = out_path / "fidont-pi-amd64"
 if amd64_bin.is_file():
-    verify_identity("fidont-pi-amd64 (marker)", extract_marker(amd64_bin), "x86_64-unknown-linux-gnu")
+    verify_binary(amd64_bin, expected, "amd64")
 print("==> Verified compiled build identity for built fidont-pi binaries.")
 PY
 
@@ -177,35 +179,41 @@ expected_ver, base_url, expected_fc, expected_oc, expected_tc = sys.argv[1:6]
 with urllib.request.urlopen(f"{base_url}/api/status", timeout=2) as r:
     st = json.loads(r.read().decode("utf-8"))
 if expected_ver:
-    assert st.get("version") == expected_ver, f"version mismatch: {st.get('version')} != {expected_ver}"
+    if not (st.get("version") == expected_ver): raise SystemExit(f"version mismatch: {st.get('version')} != {expected_ver}")
 b = st.get("build", {})
 if expected_fc:
-    assert b.get("fidont_commit") == expected_fc, f"fidont_commit mismatch: {b.get('fidont_commit')} != {expected_fc}"
+    if not (b.get("fidont_commit") == expected_fc): raise SystemExit(f"fidont_commit mismatch: {b.get('fidont_commit')} != {expected_fc}")
 if expected_oc:
-    assert b.get("opensk_commit") == expected_oc, f"opensk_commit mismatch: {b.get('opensk_commit')} != {expected_oc}"
+    if not (b.get("opensk_commit") == expected_oc): raise SystemExit(f"opensk_commit mismatch: {b.get('opensk_commit')} != {expected_oc}")
 if expected_tc:
-    assert b.get("rust_toolchain") == expected_tc, f"rust_toolchain mismatch: {b.get('rust_toolchain')} != {expected_tc}"
+    if not (b.get("rust_toolchain") == expected_tc): raise SystemExit(f"rust_toolchain mismatch: {b.get('rust_toolchain')} != {expected_tc}")
+sys.path.insert(0, "scripts")
+from release_provenance import PROFILE, verify_algorithms, source_digest
+from pathlib import Path
+if expected_tc and b.get("source_sha256") != source_digest(Path.cwd().parent):
+    raise SystemExit("Installed source fingerprint mismatch")
+if expected_tc and any(b.get(k) != v or st.get(k) != v for k, v in PROFILE.items()):
+    raise SystemExit("FN-DSA profile mismatch")
 profile = st.get("usb_profile", "composite")
 if profile in ("composite", "hid"):
-    assert st.get("hid_connected") is True, "HID not connected"
+    if not (st.get("hid_connected") is True): raise SystemExit("HID not connected")
 if profile in ("composite", "ccid"):
-    assert st.get("ccid_connected") is True, "CCID not connected"
+    if not (st.get("ccid_connected") is True): raise SystemExit("CCID not connected")
 with urllib.request.urlopen(f"{base_url}/api/metadata", timeout=2) as r:
     md = json.loads(r.read().decode("utf-8"))
 gi = md.get("authenticatorGetInfo", {})
-assert len(gi.get("aaguid", "")) == 32, "invalid GetInfo aaguid"
-assert gi.get("versions"), "missing GetInfo versions"
-assert gi.get("algorithms"), "missing GetInfo algorithms"
+if not (len(gi.get("aaguid", "")) == 32): raise SystemExit("invalid GetInfo aaguid")
+if not (gi.get("versions")): raise SystemExit("missing GetInfo versions")
+if not (gi.get("algorithms")): raise SystemExit("missing GetInfo algorithms")
 
 # Cross-check status snapshot consistency against GetInfo metadata
 auth = st.get("authenticator", {})
 status_aaguid = auth.get("aaguid", "").replace("-", "").lower()
-assert status_aaguid == gi["aaguid"].lower(), f"aaguid mismatch: status={status_aaguid} metadata={gi['aaguid']}"
-assert auth.get("firmware_version") == gi.get("firmwareVersion"), "firmwareVersion mismatch"
-assert auth.get("min_pin_length") == gi.get("minPINLength"), "minPINLength mismatch"
-assert auth.get("pin_set") == gi.get("options", {}).get("clientPin"), "clientPin mismatch"
-enabled_status_algs = sum(1 for a in st.get("algorithms", {}).get("credential", []) if a.get("enabled"))
-assert enabled_status_algs == len(gi["algorithms"]), f"enabled alg count mismatch: {enabled_status_algs} vs {len(gi['algorithms'])}"
+if not (status_aaguid == gi["aaguid"].lower()): raise SystemExit(f"aaguid mismatch: status={status_aaguid} metadata={gi['aaguid']}")
+if not (auth.get("firmware_version") == gi.get("firmwareVersion")): raise SystemExit("firmwareVersion mismatch")
+if not (auth.get("min_pin_length") == gi.get("minPINLength")): raise SystemExit("minPINLength mismatch")
+if not (auth.get("pin_set") == gi.get("options", {}).get("clientPin")): raise SystemExit("clientPin mismatch")
+verify_algorithms(st, gi)
 PY
     then
       local dir_mode store_mode
@@ -358,11 +366,11 @@ for ARCH in arm64 amd64; do
   mv "$out/fidont-ctap23-${ARCH}.qcow2.xz" "$out/FIDOnt-CTAP23-${ARCH}.qcow2.xz"
   rm -f "$RAW"
 
-  python3 - "$BASE_META_JSON" "$ARCH" "$BASE_SHA" "$GUEST_KVER" <<'PY'
+  python3 - "$BASE_META_JSON" "$ARCH" "$BASE_SHA" "$GUEST_KVER" "$base_verified" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 data = json.loads(p.read_text())
-data[sys.argv[2]] = {"base_image_sha256": sys.argv[3], "guest_kernel": sys.argv[4]}
+data[sys.argv[2]] = {"base_image_sha256": sys.argv[3], "guest_kernel": sys.argv[4], "verified": sys.argv[5] == "true"}
 p.write_text(json.dumps(data, indent=2) + "\n")
 PY
 done
@@ -391,9 +399,13 @@ for f in sorted(out_dir.iterdir()):
                 h.update(chunk)
         artifacts[f.name] = {"sha256": h.hexdigest(), "size_bytes": f.stat().st_size}
 
+with (out_dir.parent / "source.tar.gz").open("rb") as stream:
+    source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
 out_prov = {
-    "schema_version": 1,
+    "schema_version": 2,
+    "source_archive_sha256": source_sha,
     "fidont_vm_version": ct.get("package", {}).get("version", ""),
+    "source_sha256": prov["source_sha256"], "source_dirty": prov["source_dirty"],
     "fidont_vm_commit": prov.get("fidont_vm_commit", ""),
     "opensk_commit": ct.get("dependencies", {}).get("opensk", {}).get("rev", ""),
     "rust_toolchain": tc.get("toolchain", {}).get("channel", ""),
@@ -401,6 +413,12 @@ out_prov = {
     "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "base_images": base_meta,
     "artifacts": artifacts,
+}
+sys.path.insert(0, str(pi_runner / "scripts"))
+from release_provenance import verify_binary, TARGETS
+out_prov["applications"] = {
+    arch: verify_binary(out_dir / f"fidont-pi-{arch}", out_prov, arch)
+    for arch in TARGETS if f"fidont-pi-{arch}" in artifacts
 }
 (out_dir / "BUILD_PROVENANCE.json").write_text(json.dumps(out_prov, indent=2) + "\n")
 PY
