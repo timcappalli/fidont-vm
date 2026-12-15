@@ -81,6 +81,15 @@ class Recovery(unittest.TestCase):
                 state.verify_guest_units(self.root)
             self.assertIn("--root=" + str(self.root), run.call_args.args[0])
 
+    def test_custom_state_paths_refused_before_snapshot(self):
+        cfg = self.root / "etc/default/fidont-pi"
+        for arg in ("--store /srv/other", "--scp-keys /mnt/other"):
+            cfg.write_text(f'FIDONT_EXTRA_ARGS="{arg}"')
+            with self.assertRaisesRegex(ValueError, "custom"):
+                state.snapshot(self.root, self.root / "unused", "previous", "new")
+            self.assertFalse((self.root / "unused").exists())
+        state.check_paths("--store /var/lib/fidont/store.bin --scp-keys /var/lib/fidont/scp_keys.bin")
+
     def test_missing_config(self):
         config = self.root / "etc/default/fidont-pi"
         config.unlink()

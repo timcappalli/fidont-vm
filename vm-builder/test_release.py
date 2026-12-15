@@ -53,7 +53,7 @@ class ReleaseTests(unittest.TestCase):
         for p in (self.disk, self.compressed, self.vmdk, self.dist / "fidont-ctap23-arm64-stream.vmdk",
                   self.dist / "fidont-provision-store-linux-arm64"):
             p.write_bytes(p.name.encode())
-        self.helpers = {arch: {k: self.source[k] for k in ("fidont_vm_commit","source_sha256","vendor_sha256","rust_toolchain")}
+        self.helpers = {arch: {k: self.source[k] for k in ("fidont_vm_commit","fidont_vm_version","opensk_commit","source_sha256","vendor_sha256","rust_toolchain")}
                         | {"target": target} for arch, target in pkg.TARGETS.items()}
         (self.dist / "fidont-provision-store-linux-arm64").write_bytes(self.helper("arm64"))
         self.compressed.write_bytes(lzma.compress(self.disk.read_bytes()))
@@ -109,18 +109,25 @@ class ReleaseTests(unittest.TestCase):
         out.mkdir()
         records = {}
         for name in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64"):
-            (out / name).write_bytes(b"candidate")
+            shutil.copyfile(self.dist / name, out / name)
             records[name] = file_record(out / name)
-        manifest = {"applications": {"arm64": {}}, "helpers": {"arm64": {}},
-                    "base_images": {}, "artifacts": records}
-        (out / "BUILD_PROVENANCE.json").write_text(json.dumps(manifest))
-        verify_outputs(out, True, False)
+        manifest = {**self.source, "applications": {"arm64": self.app},
+                    "helpers": {"arm64": self.helpers["arm64"]}, "base_images": {}, "artifacts": records}
+        path = out / "BUILD_PROVENANCE.json"
+        for group in ("applications", "helpers"):
+            path.write_text(json.dumps(manifest | {group: {"arm64": {}}}))
+            with self.assertRaisesRegex(RuntimeError, "compiled markers"):
+                verify_outputs(out, True, False, self.source)
+        path.write_text(json.dumps(manifest))
+        verify_outputs(out, True, False, self.source)
+        with self.assertRaises(RuntimeError):
+            verify_outputs(out, True, False, self.source | {"opensk_commit": "b"*40})
         for images in (True, False):
             with self.assertRaisesRegex(RuntimeError, "Incomplete"):
-                verify_outputs(out, False, images)
+                verify_outputs(out, False, images, self.source)
         (out / "fidont-pi-arm64").write_bytes(b"corrupted")
         with self.assertRaises(RuntimeError):
-            verify_outputs(out, True, False)
+            verify_outputs(out, True, False, self.source)
         script = (ROOT / "vm-builder/build-touchly2.sh").read_text()
         gate = script.index("verify_outputs(Path(")
         self.assertLess(script.index("guest-units"), gate)
@@ -193,6 +200,21 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(first.read_bytes(), original)
         check(folder, envelope, write=True, evidence=evidence)
         check(folder, live)
+
+    def test_attestation_profile_consistency(self):
+        from vm_metadata import check
+        folder = shutil.copytree(ROOT / "metadata", self.dist / "metadata")
+        first = folder / "fidont_mds3_metadata.json"
+        original = first.read_bytes()
+        for formats, types in [(["packed"], ["basic_full", "basic_surrogate"]),
+                               (["mtc", "packed"], ["basic_surrogate"])]:
+            live = json.loads(original)
+            live["attestationFormats"] = live["authenticatorGetInfo"]["attestationFormats"] = formats
+            live["attestationTypes"] = types
+            envelope, proof = self.bound_metadata(live)
+            with self.assertRaisesRegex(ValueError, "formats or types"):
+                check(folder, envelope, write=True, evidence=proof)
+            self.assertEqual(first.read_bytes(), original)
 
     def test_pin_policy(self):
         from vm_metadata import validate_info

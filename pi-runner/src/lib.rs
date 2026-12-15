@@ -82,3 +82,20 @@ pub(crate) fn publish_file(
     }
     Ok(())
 }
+
+/// Lock a stable sibling, since every successful write replaces the store inode.
+pub fn lock_store(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if path.is_symlink() {
+        return Err(std::io::Error::other("Use the real store path, not a symlink"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false)
+        .read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(name)?;
+    file.try_lock().map_err(|e| std::io::Error::other(format!("Cannot lock {}: {e}", path.display())))?;
+    Ok(file)
+}

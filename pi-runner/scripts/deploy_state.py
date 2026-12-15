@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import fcntl
 import stat
 import subprocess
 import sys
@@ -55,7 +56,41 @@ def replace(src, dst, mode, expected):
         temp.unlink(missing_ok=True)
 
 
+def check_paths(text):
+    for option, name in (("--store", STORE), ("--scp-keys", SCP)):
+        for match in re.finditer(re.escape(option) + r"(?=[=\s'\";]|$)", text):
+            tail = text[match.end():].lstrip().removeprefix("=").lstrip()
+            value = re.split(r"[\s'\";]", tail.lstrip(chr(39) + chr(34)), maxsplit=1)[0]
+            if value != "/" + name:
+                raise ValueError(f"Cannot journal custom {option} path. Deployment refused")
+
+
+def check_config(root):
+    for name in ("etc/default/fidont-pi", "etc/systemd/system/fidont-pi.service"):
+        path = root / name
+        if path.is_file():
+            check_paths("\n".join(line for line in path.read_text().splitlines()
+                                  if not line.lstrip().startswith(("#", ";"))))
+
+
+def preflight():
+    check_config(Path("/"))
+    for prop in ("ExecStart", "Environment"):
+        check_paths(subprocess.check_output(
+            ["systemctl", "show", "fidont-pi", "-p", prop, "--value"], text=True))
+    pid = int(subprocess.check_output(
+        ["systemctl", "show", "fidont-pi", "-p", "MainPID", "--value"], text=True))
+    if pid:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
+        for i, arg in enumerate(args):
+            if arg in ("--store", "--scp-keys"):
+                expected = STORE if arg == "--store" else SCP
+                if args[i+1] != "/" + expected:
+                    raise ValueError(f"Active {arg} differs from recovery journal")
+
+
 def snapshot(root, backup, previous, candidate):
+    check_config(root)
     backup.mkdir(mode=0o700, exist_ok=True)
     if any(backup.iterdir()):
         raise ValueError("backup directory must be empty")
@@ -162,6 +197,8 @@ def prepare(root, backup, previous, candidate, tool, runner, gadget):
         replace(Path(source), staged / name, 0o700, sha)
         plan["executables"]["usr/local/bin/" + name] = sha
     helper = staged / BIN[1]
+    if plan["files"][SCP]["sha256"]:
+        subprocess.run([helper, "--validate-scp", backup / SCP], check=True)
     source = backup / STORE
     if not plan["files"][STORE]["sha256"]:
         source = backup / "blank.bin"
@@ -248,6 +285,9 @@ def apply(root, backup, rollback):
 if __name__ == "__main__":
     os.umask(0o077)
     action, directory, *args = sys.argv[1:]
+    if action == "preflight":
+        preflight()
+        sys.exit(0)
     if action == "guest-units":
         root = Path(directory).resolve()
         if root == Path("/") or not root.is_mount():
@@ -257,6 +297,11 @@ if __name__ == "__main__":
         sys.exit(0)
     if subprocess.run(["systemctl", "is-active", "--quiet", "fidont-pi"]).returncode != 3:
         raise SystemExit("Stop fidont-pi before updating or recovering state")
+    # Coordinate with the Rust runner and offline writer across replacements.
+    lock_path = Path("/" + STORE + ".lock")
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if action == "prepare":
         prepare(Path("/"), Path(directory), *args)
     elif action in ("migrate", "recover"):

@@ -100,5 +100,5 @@ fn fndsa_wrapped_credentials_survive_store_reopen() {
         key.sign_and_encode(fresh.rng(), b"after restart").unwrap();
     }
     fs::remove_file(dir.join("store.bin")).unwrap();
-    fs::remove_dir(dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }

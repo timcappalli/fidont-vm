@@ -278,6 +278,7 @@ pub struct ControlState {
     pub shutdown: AtomicBool,
     pub hid_connected: AtomicBool,
     pub ccid_connected: AtomicBool,
+    pub ccid_host_enabled: AtomicBool,
     pub ccid_release_requested: AtomicBool,
     pub ccid_fds_open: AtomicBool,
     pub cold_boot_requested: AtomicBool,
@@ -315,6 +316,7 @@ impl ControlState {
             shutdown: AtomicBool::new(false),
             hid_connected: AtomicBool::new(false),
             ccid_connected: AtomicBool::new(false),
+            ccid_host_enabled: AtomicBool::new(false),
             ccid_release_requested: AtomicBool::new(false),
             ccid_fds_open: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
@@ -1040,8 +1042,14 @@ impl ControlState {
             .arg(subcmd)
             .output()
             .map_err(|e| format!("Failed to run {}: {e}", self.gadget_script.display()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if subcmd == "power-cycle" && (output.status.success()
+            || stdout.lines().any(|line| line == "FIDONT_UDC_DISCONNECTED"))
+        {
+            self.cold_boot_requested.store(true, Ordering::SeqCst);
+        }
         if output.status.success() {
-            let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let msg = stdout.trim_start_matches("FIDONT_UDC_DISCONNECTED").trim().to_string();
             Ok(if msg.is_empty() { "ok".to_string() } else { msg })
         } else {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1052,7 +1060,6 @@ impl ControlState {
 
     pub fn trigger_usb_power_cycle(&self) -> Result<String, String> {
         self.record_event("Triggering USB gadget power-cycle & cold boot...");
-        self.cold_boot_requested.store(true, Ordering::SeqCst);
         match self.run_gadget_subcmd("power-cycle") {
             Ok(msg) => {
                 self.record_event("USB gadget power-cycle complete");
@@ -1351,7 +1358,7 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
             *self.factory_reset.lock().unwrap(),
@@ -1375,6 +1382,7 @@ impl ControlState {
             self.winking.load(Ordering::Relaxed),
             self.hid_connected.load(Ordering::Relaxed),
             self.ccid_connected.load(Ordering::Relaxed),
+            self.ccid_host_enabled.load(Ordering::Relaxed),
             self.ccid_policy().as_str(),
             self.ccid_allow_admin.load(Ordering::Relaxed),
             active_scp,
@@ -2581,7 +2589,7 @@ async function pollStatus() {
     hid.className = 'badge ' + (s.hid_connected ? 'ok' : 'warn');
 
     const ccid = document.getElementById('ccidBadge');
-    ccid.textContent = s.ccid_connected ? 'CCID: Ready' : 'CCID: Inactive';
+    ccid.textContent = s.ccid_connected ? (s.ccid_host_enabled ? 'CCID: Ready' : 'CCID: Bound') : 'CCID: Inactive';
     ccid.className = 'badge ' + (s.ccid_connected ? 'ok' : '');
 
     const scp = document.getElementById('scpBadge');
@@ -3039,6 +3047,24 @@ mod build_info_tests {
             state.revision("attestation", None),
             Some((next, "committed"))
         );
+    }
+
+    #[test]
+    fn cold_boot_follows_actual_disconnect() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("cycle-{}", rand::random::<u64>()));
+        for (script, success, reboot) in [
+            ("exit 1", false, false),
+            ("echo FIDONT_UDC_DISCONNECTED; exit 1", false, true),
+            ("exit 0", true, true),
+        ] {
+            fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+            let state = ControlState::new(UpMode::Interactive, 0, false, file.clone());
+            assert_eq!(state.trigger_usb_power_cycle().is_ok(), success);
+            assert_eq!(state.cold_boot_requested.load(Ordering::SeqCst), reboot);
+        }
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

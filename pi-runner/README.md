@@ -204,3 +204,19 @@ backup directory before startup. Recovery removes a newly created live file
 only if its bytes still match the staged version. Keep that backup private.
 USB mode changes verify the bound controller and requested services before
 saving settings. Stopping USB preserves the startup mode.
+
+### Store ownership and deployment checks
+
+The runner and provisioning tools use a sibling lock file (for example,
+`store.bin.lock`). Stop the runner before editing its store offline. Leave the
+lock file in place. The runner also checks for independent store changes
+before overwriting a saved image.
+
+The Touchly2 deployment script supports the standard store and SCP key paths.
+It rejects custom paths before stopping the service. An invalid existing SCP
+identity must be recovered from backup. Use the provisioning helper's
+`--validate-scp PATH` to check it without writing. Rebuild older prebuilt
+helpers to include the version and OpenSK commit in their identity markers.
+
+For composite USB, `ccid_connected` indicates successful controller binding
+and endpoint setup. Check `ccid_host_enabled` separately for host enablement.

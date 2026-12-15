@@ -182,22 +182,14 @@ impl FfsEndpoints {
         ep0.write_all(&strings)?;
 
         // Bind UDC now that ep0 descriptors are active and ep1..ep3 exist
-        if gadget_script.exists() {
-            match Command::new(gadget_script).arg("bind-udc").output() {
-                Ok(out) if !out.status.success() => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    control.push_log(format!("[ccid] bind-udc warning: {}", stderr.trim()));
-                }
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    if !stdout.trim().is_empty() {
-                        control.push_log(format!("[ccid] {}", stdout.trim()));
-                    }
-                }
-                Err(e) => {
-                    control.push_log(format!("[ccid] Failed to invoke {}: {e}", gadget_script.display()));
-                }
-            }
+        let out = Command::new(gadget_script).arg("bind-udc").output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!("bind-udc failed ({}): {}", out.status,
+                String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.trim().is_empty() {
+            control.push_log(format!("[ccid] {}", stdout.trim()));
         }
 
         let ep_out = OpenOptions::new()
@@ -290,12 +282,16 @@ where
             accum.clear();
             engine.reset();
             let mut ep_enabled = false;
+            control.ccid_host_enabled.store(false, Ordering::Relaxed);
             let mut abort_setup = None;
 
             loop {
+                control.ccid_host_enabled.store(ep_enabled, Ordering::Relaxed);
                 if control.shutdown.load(Ordering::Relaxed) {
                     reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                     drop(eps);
+                    control.ccid_host_enabled.store(false, Ordering::Relaxed);
+                    control.ccid_connected.store(false, Ordering::Relaxed);
                     control.ccid_fds_open.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -319,6 +315,7 @@ where
                     Ep0Transition::None => {}
                 }
 
+                control.ccid_host_enabled.store(ep_enabled, Ordering::Relaxed);
                 let fd = eps.ep_out.as_raw_fd();
                 let mut pfd = libc::pollfd {
                     fd,
@@ -361,6 +358,7 @@ where
                     }
                     Ok(n) => {
                         ep_enabled = true;
+                        control.ccid_host_enabled.store(true, Ordering::Relaxed);
                         accum.extend_from_slice(&rx_buf[..n]);
                         // Check if full CCID frame (10 + dwLength) has arrived
                         while accum.len() >= 10 {
@@ -485,6 +483,7 @@ where
             // in `fidont-usb-gadget.sh` succeed synchronously without EBUSY.
             reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
             drop(eps);
+            control.ccid_host_enabled.store(false, Ordering::Relaxed);
             control.ccid_connected.store(false, Ordering::Relaxed);
             control.ccid_fds_open.store(false, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(100));
@@ -613,6 +612,18 @@ fn write_bulk_in(ep_in: &mut File, mut data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_bind_cannot_initialize_endpoints() {
+        let dir = std::env::temp_dir().join(format!("ffs-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        for n in 0..4 { File::create(dir.join(format!("ep{n}"))).unwrap(); }
+        let state = ControlState::new(crate::control::UpMode::Interactive, 0, false, PathBuf::new());
+        assert!(FfsEndpoints::open_and_init(&dir, Path::new("/usr/bin/false"), &state).is_err());
+        assert!(FfsEndpoints::open_and_init(&dir, &dir.join("missing"), &state).is_err());
+        assert!(FfsEndpoints::open_and_init(&dir, Path::new("/usr/bin/true"), &state).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_ccid_descriptor_and_ffs_v2_layout() {

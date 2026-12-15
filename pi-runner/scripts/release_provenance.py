@@ -148,7 +148,7 @@ def bundle_inventory(root):
             for p in sorted(root.rglob("*")) if p.is_file() and p != root / "BUILD_PROVENANCE.json"}
 
 
-def verify_outputs(out, native_only, images):
+def verify_outputs(out, native_only, images, source):
     """Reopen the completed manifest and artifacts before touching the service."""
     manifest = json.loads((out / "BUILD_PROVENANCE.json").read_text())
     targets = {"arm64"} if native_only else set(TARGETS)
@@ -162,11 +162,19 @@ def verify_outputs(out, native_only, images):
             or set(manifest["base_images"]) != (targets if images else set())
             or set(manifest["artifacts"]) != expected):
         raise RuntimeError("Incomplete build outputs")
+    identity = {k: source[k] for k in ("fidont_vm_version", "fidont_vm_commit", "opensk_commit",
+                "source_sha256", "vendor_sha256", "rust_toolchain", "cargo_lock_sha256", "source_dirty")}
+    check_sources(manifest, identity)
     for name in expected:
         record = file_record(out / name)
         if not record["size_bytes"]:
             raise RuntimeError(f"Empty output {name}")
         check_record(name, manifest["artifacts"][name], record)
+    for arch in targets:
+        app = verify_binary(out / f"fidont-pi-{arch}", identity, arch)
+        helper = verify_helper((out / f"fidont-provision-store-linux-{arch}").read_bytes(), identity, arch)
+        if (app != manifest["applications"][arch] or helper != manifest["helpers"][arch]):
+            raise RuntimeError(f"Recorded {arch} identity differs from compiled markers")
 
 
 def source_candidates(root):
@@ -262,7 +270,7 @@ def locked_vendor_digest(runner):
 
 def verify_helper(data, expected, arch):
     identity = extract_binary_build_identity(data, b"FIDONT_PROVISION_IDENTITY=")
-    required = {k: expected[k] for k in ("fidont_vm_commit", "source_sha256", "vendor_sha256", "rust_toolchain")}
+    required = {k: expected[k] for k in ("fidont_vm_commit", "fidont_vm_version", "opensk_commit", "source_sha256", "vendor_sha256", "rust_toolchain")}
     required["target"] = TARGETS[arch]
     if identity != required:
         raise RuntimeError(f"Missing or incorrect {arch} provisioning identity")

@@ -86,6 +86,19 @@ fn offline_migration_and_verified_external_root() {
         assert!(!output.exists());
         assert_eq!(fs::read(bad).unwrap(), before);
     }
+    {
+        let stale = dir.join("stale.bin");
+        fs::copy(&migrated, &stale).unwrap();
+        let mut other = open(stale.clone());
+        other.set_aaguid(&[9; 16]).unwrap();
+        assert_eq!(read_profile(&other).name(), "unknown");
+        drop(other);
+        let result = Command::new(tool).arg("--store").arg(&stale)
+            .args(["--prepare-deployment", "--out"]).arg(dir.join("invalid"))
+            .output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("AAGUID mismatch"));
+    }
     env.remove(PACKED_PROFILE).unwrap();
     assert_eq!(read_profile(&env).name(), "unknown");
     drop(env);
@@ -405,4 +418,42 @@ fn conflicting_toggles_supersede_replacements() {
         assert_eq!(c.revision("algorithms", Some(list)).unwrap().1, "superseded");
         assert_eq!(c.revision("algorithms", Some(toggle)).unwrap().1, "committed");
     }
+}
+
+#[test]
+fn writer_ownership_survives_reopen_and_detects_external_change() {
+    let dir = std::env::temp_dir().join(format!("fidont-lock-{}", rand::random::<u64>()));
+    let path = dir.join("store.bin");
+    let open = || PiEnv::new(Some(path.clone()), SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new())));
+    let owner = open().unwrap();
+    assert!(open().is_err());
+    let mut fresh = owner.reopen().unwrap();
+    drop(owner);
+    assert!(open().is_err());
+    assert!(!Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+        .arg("--store").arg(&path).args(["--migrate-store", "--out"]).arg(dir.join("out"))
+        .output().unwrap().status.success());
+    fs::write(&path, b"external").unwrap();
+    assert!(fresh.update_algorithms(Some(&[-7]), None).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+    drop(fresh);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn validation_never_creates_or_repairs_scp_identity() {
+    let file = std::env::temp_dir().join(format!("fidont-scp-{}", rand::random::<u64>()));
+    let validate = || Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+        .arg("--validate-scp").arg(&file).output().unwrap().status.success();
+    assert!(!validate());
+    assert!(!file.exists());
+    fs::write(&file, b"invalid").unwrap();
+    assert!(!validate());
+    assert_eq!(fs::read(&file).unwrap(), b"invalid");
+    let bytes = fidont_pi::scp::certs::ScpKeySeeds::random().to_bytes();
+    fs::write(&file, &bytes).unwrap();
+    assert!(validate());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    fs::remove_file(file).unwrap();
 }

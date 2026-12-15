@@ -208,6 +208,15 @@ if expected_tc and b.get("source_sha256") != source_digest(Path.cwd().parent):
 if expected_tc and any(b.get(k) != v or st.get(k) != v for k, v in PROFILE.items()):
     raise SystemExit("FN-DSA profile mismatch")
 profile = st.get("usb_profile", "composite")
+if profile not in ("composite", "hid", "ccid"):
+    raise SystemExit("Invalid USB profile")
+if expected_tc:
+    import subprocess
+    mode = st.get("usb_mode")
+    if mode not in ("gadget", "usbip", "virtualhere"):
+        raise SystemExit("USB transport inactive")
+    subprocess.run(["sudo", "-n", "/usr/local/bin/fidont-usb-gadget.sh", "verify-mode",
+                    mode, profile], timeout=5, check=True)
 if profile in ("composite", "hid"):
     if not (st.get("hid_connected") is True): raise SystemExit("HID not connected")
 if profile in ("composite", "ccid"):
@@ -371,8 +380,11 @@ python3 - "$out" "$native_only" "$images" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, "scripts")
-from release_provenance import verify_outputs
-verify_outputs(Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true")
+import json
+from release_provenance import verify_outputs, source_digest, vendor_tree
+source = json.loads(Path("../BUILD_PROVENANCE.json").read_text())
+source.update(source_sha256=source_digest(Path.cwd().parent), vendor_sha256=vendor_tree(Path.cwd()))
+verify_outputs(Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true", source)
 PY
 echo "All requested outputs verified: $out"
 
@@ -382,6 +394,10 @@ if $deploy; then
   test -x "$out/fidont-provision-store-linux-arm64"
   bash -n "$GADGET_SH"
 
+  sudo python3 -I scripts/deploy_state.py preflight /
+  if sudo test -e /var/lib/fidont/scp_keys.bin; then
+    sudo "$out/fidont-provision-store-linux-arm64" --validate-scp /var/lib/fidont/scp_keys.bin
+  fi
   HTTP_BASE="$(resolve_http_base)"
   BACKUP_DIR="/var/backups/fidont-deploy/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   PREV_STATUS=$(curl -fsS --max-time 2 "${HTTP_BASE}/api/status" 2>/dev/null || true)

@@ -19,6 +19,11 @@ ROOTS = ["5f468ea04120261ba2707989b83b8eaf40ce690a51f2a2ac13e28a988497c1f2",
 
 
 def validate_trust(statement, anchors, name):
+    # These five VM profiles pin both MTC and packed issuers. Do not
+    # publish those anchors for a different or incomplete format set.
+    if (statement.get("attestationFormats") != ["mtc", "packed"]
+            or statement.get("attestationTypes") != ["basic_full", "basic_surrogate"]):
+        raise ValueError(f"{name}: inconsistent VM attestation formats or types")
     roots = statement.get("attestationRootCertificates")
     if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots) or [
         hashlib.sha256(base64.b64decode(r, validate=True)).hexdigest() for r in roots

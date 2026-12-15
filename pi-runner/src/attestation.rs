@@ -238,7 +238,7 @@ impl BatchProfile {
 
 /// Validate raw packed material or the optional classical pair inside MTC.
 /// MTC-only images have no classical issuer to publish.
-pub fn checked_packed_leaf(batch: &Attestation) -> Result<Option<Vec<u8>>, String> {
+pub fn checked_packed_leaf(batch: &Attestation, aaguid: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
     if let Some(entries) = cbor_read(&batch.certificate).ok().and_then(|v| v.extract_map()) {
         let field = |name: &str| entries.iter()
             .find(|(k, _)| k.clone().extract_text_string().as_deref() == Some(name))
@@ -246,7 +246,7 @@ pub fn checked_packed_leaf(batch: &Attestation) -> Result<Option<Vec<u8>>, Strin
             .transpose();
         match (field("cKey")?, field("cX5c")?) {
             (Some(key), Some(leaf)) => {
-                validate_packed_pair(&key, &leaf)?;
+                validate_packed_identity(&key, &leaf, aaguid)?;
                 Ok(Some(leaf))
             }
             (None, None) if opensk::ctap::mtc::ProvisionedMtcAttestation::from_bytes(
@@ -255,7 +255,7 @@ pub fn checked_packed_leaf(batch: &Attestation) -> Result<Option<Vec<u8>>, Strin
             _ => Err("incomplete classical attestation".into()),
         }
     } else {
-        validate_packed_pair(&batch.wrapped_private_key, &batch.certificate)?;
+        validate_packed_identity(&batch.wrapped_private_key, &batch.certificate, aaguid)?;
         Ok(Some(batch.certificate.clone()))
     }
 }
@@ -273,7 +273,7 @@ pub fn read_profile(store: &impl Persist) -> BatchProfile {
         if digest != &Sha256::digest(&cert.certificate)[..] {
             return None;
         }
-        checked_packed_leaf(&cert).ok()??;
+        checked_packed_leaf(&cert, &store.aaguid().ok()?).ok()??;
         if let Some(data) = profile.strip_prefix(b"ext1") {
             return external_root(store, data).map(BatchProfile::External);
         }
@@ -939,9 +939,17 @@ pub fn generate_packed_attestation(
 /// Compare the actual TBSCertificate subjectPublicKeyInfo, never an arbitrary
 /// matching byte sequence elsewhere in the certificate.
 pub fn validate_packed_pair(secret: &[u8], leaf: &[u8]) -> Result<(), String> {
+    validate_pair(secret, leaf, None)
+}
+
+pub fn validate_packed_identity(secret: &[u8], leaf: &[u8], guid: &[u8; 16]) -> Result<(), String> {
+    validate_pair(secret, leaf, Some(guid))
+}
+
+fn validate_pair(secret: &[u8], leaf: &[u8], guid: Option<&[u8; 16]>) -> Result<(), String> {
     use der::{AnyRef, Decode, Encode, Reader, SliceReader, Tag, Tagged};
     use opensk::api::private_key::PrivateKey;
-    fn subject_key(leaf: &[u8]) -> der::Result<Vec<u8>> {
+    fn subject_key(leaf: &[u8]) -> der::Result<(Vec<u8>, Vec<Vec<u8>>)> {
         let cert = AnyRef::from_der(leaf)?;
         cert.tag().assert_eq(Tag::Sequence)?;
         let mut fields = SliceReader::new(cert.value())?;
@@ -955,7 +963,34 @@ pub fn validate_packed_pair(secret: &[u8], leaf: &[u8]) -> Result<(), String> {
         for tag in [Tag::Integer, Tag::Sequence, Tag::Sequence, Tag::Sequence, Tag::Sequence] {
             body.decode::<AnyRef>()?.tag().assert_eq(tag)?;
         }
-        body.decode::<AnyRef>()?.to_der()
+        let spki = body.decode::<AnyRef>()?.to_der()?;
+        let mut ids = Vec::new();
+        while !body.is_finished() {
+            let field: AnyRef = body.decode()?;
+            if !matches!(field.tag(), Tag::ContextSpecific { number: der::TagNumber(3), .. }) {
+                continue;
+            }
+            let sequence = AnyRef::from_der(field.value())?;
+            sequence.tag().assert_eq(Tag::Sequence)?;
+            let mut extensions = SliceReader::new(sequence.value())?;
+            while !extensions.is_finished() {
+                let entry: AnyRef = extensions.decode()?;
+                entry.tag().assert_eq(Tag::Sequence)?;
+                let mut parts = SliceReader::new(entry.value())?;
+                let oid = parts.decode::<AnyRef>()?.to_der()?;
+                if oid != der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]) {
+                    continue;
+                }
+                if Tag::peek(&parts)? == Tag::Boolean {
+                    parts.decode::<bool>()?;
+                }
+                let value: AnyRef = parts.decode()?;
+                value.tag().assert_eq(Tag::OctetString)?;
+                parts.finish()?;
+                ids.push(value.value().to_vec());
+            }
+        }
+        Ok((spki, ids))
     }
     let key = PrivateKey::<crate::env::PiEnv>::from_attestation_bytes(secret)
         .ok_or("invalid packed key")?;
@@ -976,7 +1011,11 @@ pub fn validate_packed_pair(secret: &[u8], leaf: &[u8]) -> Result<(), String> {
             &[2, 16, 840, 1, 101, 3, 4, 3, (-alg - 31) as u64], &field(-1)?),
         _ => return Err("unsupported packed key".into()),
     };
-    if subject_key(leaf).map_err(|_| "invalid packed certificate")? != expected {
+    let (public, ids) = subject_key(leaf).map_err(|_| "invalid packed certificate")?;
+    if ids.len() > 1 || guid.is_some_and(|g| ids.first().is_some_and(|id| *id != der_octet_string(g))) {
+        return Err("packed certificate AAGUID mismatch".into());
+    }
+    if public != expected {
         return Err("packed certificate and key do not match".into());
     }
     Ok(())
@@ -988,7 +1027,8 @@ pub fn apply_packed_attestation_to_persist<P: Persist>(
     persist: &mut P,
     generated: &GeneratedPackedAttestation,
 ) -> Result<(), String> {
-    validate_packed_pair(&generated.ckey_bytes, &generated.leaf_cert_der)?;
+    let guid = persist.aaguid().map_err(|_| "cannot read AAGUID")?;
+    validate_packed_identity(&generated.ckey_bytes, &generated.leaf_cert_der, &guid)?;
     let existing = persist
         .get_attestation(AttestationId::Batch)
         .map_err(|e| format!("Failed to read Batch attestation: {e:?}"))?;

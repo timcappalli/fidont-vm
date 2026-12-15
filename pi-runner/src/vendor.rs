@@ -189,6 +189,9 @@ fn process_vendor_configure(
             }
         }
         if let Some(aaguid_bytes) = params.aaguid {
+            if image.aaguid()? != aaguid_bytes {
+                crate::attestation::clear_profile(image)?;
+            }
             image.set_aaguid(&aaguid_bytes)?;
             response.aaguid_programmed = true;
         }

@@ -366,12 +366,16 @@ fn main() {
     let store_path = args.store_path.clone();
     let hid_for_build = hid.clone();
     let ctrl_for_build = control.clone();
-    let build_ctap = move || -> std::io::Result<Ctap<PiEnv>> {
-        let env = PiEnv::new(
-            Some(store_path.clone()),
-            hid_for_build.clone(),
-            ctrl_for_build.clone(),
-        )?;
+    let build_ctap = move |previous: Option<&PiEnv>| -> std::io::Result<Ctap<PiEnv>> {
+        let env = if let Some(previous) = previous {
+            previous.reopen()?
+        } else {
+            PiEnv::new(
+                Some(store_path.clone()),
+                hid_for_build.clone(),
+                ctrl_for_build.clone(),
+            )?
+        };
         ctrl_for_build.clear_legacy_decisions();
         let mut ctap = Ctap::new(env);
         let applied = PackedAttestationConfig::load_or_default(&store_path);
@@ -380,7 +384,7 @@ fn main() {
     };
 
     let ctap_shared = Arc::new(Mutex::new(
-        build_ctap().expect("failed to initialize persistent store"),
+        build_ctap(None).expect("failed to initialize persistent store"),
     ));
 
     // Immediate non-blocking persistence hook for POST /api/algorithms: if CTAP is idle,
@@ -484,7 +488,7 @@ fn main() {
                 .persist()
                 .reset()
                 .map_err(|e| format!("{e:?}"))
-                .and_then(|_| build_ctap().map_err(|e| e.to_string()))
+                .and_then(|_| build_ctap(Some(ctap.env())).map_err(|e| e.to_string()))
                 .and_then(|fresh| {
                     *ctap = fresh;
                     let store = ctap.env().persist();
@@ -509,7 +513,7 @@ fn main() {
             control.push_log("[fidont-pi] Cold-booting OpenSK CTAP state (preserving flash store)");
             {
                 let mut ctap = ctap_shared.lock().unwrap();
-                match build_ctap() {
+                match build_ctap(Some(ctap.env())) {
                     Ok(fresh) => *ctap = fresh,
                     Err(e) => control.push_log(format!("Cold boot failed: {e}")),
                 }
@@ -538,7 +542,7 @@ fn main() {
                         ));
                         control.cold_boot_requested.store(false, Ordering::SeqCst);
                         let mut ctap = ctap_shared.lock().unwrap();
-                        match build_ctap() {
+                        match build_ctap(Some(ctap.env())) {
                             Ok(fresh) => *ctap = fresh,
                             Err(e) => control.push_log(format!("Cold boot failed: {e}")),
                         }
@@ -747,7 +751,7 @@ mod algorithm_tests {
             (vec![], vec![ps])
         );
         fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -781,7 +785,7 @@ mod algorithm_tests {
         assert_eq!(cleared.env().read_persisted_algorithms(), (vec![], vec![]));
         assert!(advertised(&mut cleared).contains(&-7));
         fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -931,6 +935,7 @@ mod persistence_regressions {
         assert_eq!(ctrl.packed_attestation(), new);
         assert_eq!(ctrl.committed_state().profile.name(), "generated");
         assert!(meta.contains("basic_full"));
+        drop(ct);
         let (mut restarted, c) = open(&p);
         let after = restarted
             .env()

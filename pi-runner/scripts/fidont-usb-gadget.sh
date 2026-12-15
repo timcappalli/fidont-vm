@@ -558,6 +558,7 @@ bind_udc_now() {
     wait_for_hidg0
   fi
 
+  [[ -n "$udc" && "$(cat "$GADGET_DIR/UDC")" == "$udc" ]] || return 1
   local mode="virtualhere"
   [[ -f "$STATE_FILE" ]] && mode="$(cat "$STATE_FILE")"
   echo "FIDOn't USB bound: mode=${mode} profile=${profile} udc=${udc} vid:pid=${USB_VID}:${USB_PID}"
@@ -694,6 +695,9 @@ power_cycle() {
     [[ -e "$FFS_DIR/ep1" && -e "$FFS_DIR/ep2" && -e "$FFS_DIR/ep3" ]] || return 1
   fi
   unbind_udc || return 1
+  # The control plane must reset CTAP after a real disconnect even if
+  # reattachment fails. Earlier failures leave the original session intact.
+  echo "FIDONT_UDC_DISCONNECTED"
   sleep 1.2
   echo "$udc" > "$GADGET_DIR/UDC" || return 1
   if [[ "$udc" == usbip-vudc* ]]; then

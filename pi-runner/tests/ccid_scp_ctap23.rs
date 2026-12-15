@@ -1076,7 +1076,7 @@ fn ccid_cancellation_and_resets_leave_hid_touch_owned_by_hid() {
     );
     drop(reopened);
     std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1144,7 +1144,7 @@ fn ccid_handoff_requires_fresh_touch_and_cancel_preserves_previous_credential() 
     assert_eq!(assertion[0], 0);
     drop(reopened);
     std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

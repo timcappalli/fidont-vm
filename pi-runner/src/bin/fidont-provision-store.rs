@@ -141,7 +141,7 @@ fn verify_root(store: &OfflineStore, path: &Path) -> Result<(Vec<u8>, Vec<u8>), 
         .map_err(|e| format!("{e:?}"))?
         .ok_or("missing batch")?;
     let cert = &batch.certificate;
-    let leaf = fidont_pi::attestation::checked_packed_leaf(&batch)?
+    let leaf = fidont_pi::attestation::checked_packed_leaf(&batch, &store.aaguid().map_err(|_| "invalid AAGUID")?)?
         .ok_or("no packed certificate")?;
     let pem = fs::read_to_string(path).map_err(|e| e.to_string())?;
     if pem.matches("-----BEGIN").count() != 1 || !pem.contains("-----BEGIN CERTIFICATE-----") {
@@ -226,6 +226,10 @@ fn vm_mtc(store: &OfflineStore) -> Result<(), String> {
 const IDENTITY: &str = concat!(
     "FIDONT_PROVISION_IDENTITY={\"fidont_vm_commit\":\"",
     env!("FIDONT_BUILD_COMMIT"),
+    "\",\"opensk_commit\":\"",
+    env!("FIDONT_BUILD_OPENSK_COMMIT"),
+    "\",\"fidont_vm_version\":\"",
+    env!("CARGO_PKG_VERSION"),
     "\",\"source_sha256\":\"",
     env!("FIDONT_SOURCE_SHA256"),
     "\",\"vendor_sha256\":\"",
@@ -278,6 +282,15 @@ fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--validate-scp") {
+        let path = std::env::args_os().nth(2).expect("--validate-scp PATH");
+        if fs::read(path).ok().and_then(|bytes|
+            fidont_pi::scp::certs::ScpKeySeeds::from_bytes(&bytes)).is_none() {
+            eprintln!("Cannot load existing SCP identity; restore a valid backup");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--initialize-scp") {
         let path = std::env::args_os().nth(2).expect("--initialize-scp PATH");
         fidont_pi::scp::certs::ScpKeySeeds::load_or_create(Some(Path::new(&path)))
@@ -319,6 +332,9 @@ fn main() {
         std::process::exit(2);
     });
 
+    let editing_store = migrate || issuer.is_some() || ckey_cbor_path.is_some();
+    let _lock = editing_store.then(|| fidont_pi::lock_store(&store_path)
+        .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) }));
     let mut store = OfflineStore::open(&store_path).unwrap_or_else(|e| {
         eprintln!("Error: {e}");
         std::process::exit(1);
@@ -355,7 +371,7 @@ fn main() {
     if let (Some(ckey_p), Some(cx5c_p)) = (ckey_cbor_path, cx5c_der_path) {
         let ckey_bytes = fs::read(&ckey_p).expect("Failed to read --classical-key-cbor");
         let cx5c_bytes = fs::read(&cx5c_p).expect("Failed to read --classical-cert-der");
-        fidont_pi::attestation::validate_packed_pair(&ckey_bytes, &cx5c_bytes)
+        fidont_pi::attestation::validate_packed_identity(&ckey_bytes, &cx5c_bytes, &store.aaguid().expect("invalid AAGUID"))
             .unwrap_or_else(|err| { eprintln!("Invalid classical pair: {err}"); std::process::exit(1) });
         let current_batch = batch.expect("Store has no Batch attestation to update!");
 
@@ -420,7 +436,7 @@ fn main() {
         if let Some(batch) = store.get_attestation(AttestationId::Batch)
             .expect("cannot read batch attestation")
         {
-            fidont_pi::attestation::checked_packed_leaf(&batch).unwrap_or_else(|err| {
+            fidont_pi::attestation::checked_packed_leaf(&batch, &store.aaguid().expect("invalid AAGUID")).unwrap_or_else(|err| {
                 eprintln!("Invalid batch attestation: {err}");
                 std::process::exit(1);
             });
@@ -434,8 +450,13 @@ fn main() {
         if pages >= 16 {
             fidont_pi::env::seal_image(&mut store.store).expect("failed to seal store");
         }
-        let dest = store_out.unwrap_or(store_path);
-        store.save(&dest, migrate).unwrap_or_else(|e| {
+        let dest = store_out.as_ref().unwrap_or(&store_path);
+        use sha2::{Digest, Sha256};
+        if format!("{:x}", Sha256::digest(fs::read(&store_path).expect("reread source"))) != store.source_sha256 {
+            eprintln!("Store changed independently");
+            std::process::exit(1);
+        }
+        store.save(dest, migrate || dest != &store_path).unwrap_or_else(|e| {
             eprintln!("Save failed: {e}");
             std::process::exit(1);
         });

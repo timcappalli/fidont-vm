@@ -348,6 +348,8 @@ impl UserPresence for PiUserPresence {
 }
 
 pub struct PiEnv {
+    store_lock: Option<Arc<fs::File>>,
+    disk_digest: std::cell::Cell<Option<[u8; 32]>>,
     rng: SystemRng,
     user_presence: PiUserPresence,
     store: Store<BufferStorage>,
@@ -365,7 +367,29 @@ impl PiEnv {
         hid: SharedHid,
         control: Arc<ControlState>,
     ) -> std::io::Result<Self> {
-        let storage = load_buffer_storage(store_path.as_deref())?;
+        let lock = store_path.as_deref().map(crate::lock_store).transpose()?.map(Arc::new);
+        Self::load(store_path, hid, control, lock)
+    }
+
+    /// Reconstruct CTAP while retaining ownership across the handoff.
+    pub fn reopen(&self) -> std::io::Result<Self> {
+        if let Some(path) = &self.store_path {
+            self.check_disk(path)?;
+        }
+        Self::load(self.store_path.clone(), self.hid.clone(), self.control.clone(), self.store_lock.clone())
+    }
+
+    fn check_disk(&self, path: &Path) -> std::io::Result<()> {
+        use sha2::{Digest, Sha256};
+        if path.is_symlink() || self.disk_digest.get() != Some(Sha256::digest(fs::read(path)?).into()) {
+            return Err(std::io::Error::other("store changed independently"));
+        }
+        Ok(())
+    }
+
+    fn load(store_path: Option<PathBuf>, hid: SharedHid, control: Arc<ControlState>,
+            store_lock: Option<Arc<fs::File>>) -> std::io::Result<Self> {
+        let (storage, digest) = load_buffer_storage(store_path.as_deref())?;
         let store = Store::new(storage).map_err(|(err, _)| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -377,6 +401,8 @@ impl PiEnv {
         let customization = DEFAULT_CUSTOMIZATION; // max_msg_size = 16,384 B (matches MDS3 statement & fits ML-DSA-87 + CTAP2_ERR_REQUEST_TOO_LARGE tests)
 
         let mut env = Self {
+            store_lock,
+            disk_digest: std::cell::Cell::new(digest),
             rng: SystemRng,
             user_presence: PiUserPresence::new(control.clone(), hid.clone()),
             store,
@@ -387,12 +413,9 @@ impl PiEnv {
             control,
             soft_reset: false,
         };
-        if let Some(path) = env.store_path.as_ref() {
-            // Existing legacy images are migrated on the next successful write.
-            if !path.try_exists()? {
+        if env.store_path.is_some() && digest.is_none() {
                 seal_image(&mut env.store)?;
                 env.flush_image(&env.store)?;
-            }
         }
         Ok(env)
     }
@@ -519,18 +542,27 @@ impl PiEnv {
         let Some(path) = &self.store_path else {
             return Ok(());
         };
-        crate::publish_private(path, false, |file| {
+        use sha2::{Digest, Sha256};
+        let initial = self.disk_digest.get().is_none();
+        let mut hash = Sha256::new();
+        crate::publish_private(path, initial, |file| {
             let storage = image.storage();
             let total_pages = storage.num_pages();
             for page in 0..total_pages {
                 let slice = storage
                     .read_slice(StorageIndex { page, byte: 0 }, PAGE_SIZE)
                     .map_err(|e| format!("storage read_slice page {page} failed: {e:?}"))?;
+                hash.update(&slice);
                 file.write_all(&slice).map_err(|e| e.to_string())?;
+            }
+            if !initial {
+                self.check_disk(path).map_err(|e| e.to_string())?;
             }
             Ok(())
         })
-        .map_err(std::io::Error::other)
+        .map_err(std::io::Error::other)?;
+        self.disk_digest.set(Some(hash.finalize().into()));
+        Ok(())
     }
 
     pub fn snapshot(&self) -> AuthenticatorSnapshot {
@@ -607,7 +639,9 @@ fn buffer_options() -> BufferOptions {
     }
 }
 
-fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<BufferStorage> {
+fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<(BufferStorage, Option<[u8; 32]>)> {
+    use sha2::{Digest, Sha256};
+    let mut digest = None;
     let bytes = match path.map(fs::read).transpose() {
         Ok(Some(data)) => {
             if !(16 * PAGE_SIZE..=STORE_BYTES).contains(&data.len()) || data.len() % PAGE_SIZE != 0
@@ -620,12 +654,13 @@ fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<BufferStorage> {
                     ),
                 ));
             }
+            digest = Some(Sha256::digest(&data).into());
             data.into_boxed_slice()
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => vec![0xff; STORE_BYTES].into_boxed_slice(),
     };
-    Ok(BufferStorage::new(bytes, buffer_options()))
+    Ok((BufferStorage::new(bytes, buffer_options()), digest))
 }
 
 pub(crate) struct StagedStore(Store<BufferStorage>);
