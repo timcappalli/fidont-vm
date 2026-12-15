@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pi-runner" / "scripts"))
 from release_provenance import (
-    management_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
+    management_files, source_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
     file_record, verify_binary, verify_identity, vendor_digest, locked_vendor_digest, verify_helper,
 )
 
@@ -319,6 +319,13 @@ def verify_tarball_provenance(
             allowed.update(f"bin/fidont-provision-store-linux-{arch}" for arch in TARGETS)
             if root == "fidont-pi-bundle":
                 allowed.add("bin/fidont-pi")
+        permitted = set(required_files) | allowed
+        if root == "fidont-pi-bundle":
+            permitted.update(source_files(Path(__file__).resolve().parents[1]))
+            permitted.add("pi-runner/.cargo/config.toml")
+            permitted.update(n for n in members if n.startswith("pi-runner/vendor/"))
+        if extra := members.keys() - permitted:
+            raise RuntimeError(f"Unexpected bundle files: {sorted(extra)}")
         for name in allowed & members.keys():
             if not members[name].mode & 0o100:
                 raise RuntimeError(f"Missing executable mode: {name}")

@@ -291,7 +291,6 @@
     "firmwareVersion": 260,
     "maxCredBlobLength": 32,
     "maxRPIDsForSetMinPINLength": 8,
-    "remainingDiscoverableCredentials": 150,
     "attestationFormats": [
       "mtc",
       "packed"

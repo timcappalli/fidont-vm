@@ -132,6 +132,10 @@ def apply(root, backup, rollback):
         expected = candidates.get(name)
         if current != original and not (rollback and expected and current == expected):
             raise ValueError(f"{name} changed independently. Preserve current state and reconcile manually")
+        if rollback and original is None and current is not None and name in STATE:
+            staged = backup / ("candidate.scp" if name == SCP else "candidate.bin")
+            if digest(staged) != current:
+                raise ValueError(f"Cannot remove {name}: restore {staged} from the live file before retrying rollback")
         if not rollback and name not in STATE:
             if not expected or digest(backup / "executables" / Path(name).name) != expected:
                 raise ValueError(f"damaged staged executable {name}")

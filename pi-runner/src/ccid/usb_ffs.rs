@@ -254,10 +254,16 @@ where
                 continue;
             }
 
+            // Reserve the endpoints before opening ep0. A concurrent mode
+            // change must wait for initialization as well as active transfers.
+            control.ccid_fds_open.store(true, Ordering::SeqCst);
+            if control.ccid_release_requested.load(Ordering::SeqCst) {
+                control.ccid_fds_open.store(false, Ordering::SeqCst);
+                continue;
+            }
             let mut eps = match FfsEndpoints::open_and_init(&ffs_dir, &gadget_script, &control) {
                 Ok(e) => {
                     last_init_err = None;
-                    control.ccid_fds_open.store(true, Ordering::SeqCst);
                     control.ccid_connected.store(true, Ordering::Relaxed);
                     control.push_log(format!(
                         "[ccid] FunctionFS CCID interface active at {}",
@@ -266,6 +272,7 @@ where
                     e
                 }
                 Err(err) => {
+                    control.ccid_fds_open.store(false, Ordering::SeqCst);
                     control.ccid_connected.store(false, Ordering::Relaxed);
                     let msg = format!("{err}");
                     if last_init_err.as_deref() != Some(msg.as_str()) {
@@ -343,6 +350,9 @@ where
                     continue;
                 }
 
+                if control.ccid_release_requested.load(Ordering::SeqCst) {
+                    break;
+                }
                 match eps.ep_out.read(&mut rx_buf) {
                     Ok(0) => {
                         // Zero-length packet or temporary endpoint disable; keep ep0 open.

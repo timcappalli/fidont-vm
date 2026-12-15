@@ -47,6 +47,7 @@ jobs:
           bash -n vm-builder/build-touchly2.sh
           python3 vm-builder/test_release.py
           python3 vm-builder/test_recovery.py
+          bash vm-builder/test_usb.sh
       - name: Install pinned Rust toolchain
         run: rustup show
         working-directory: pi-runner

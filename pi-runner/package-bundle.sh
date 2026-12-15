@@ -31,7 +31,7 @@ populate_tools_and_certs() {
   local dest="$1"
   mkdir -p "${dest}/tools" "${dest}/bin"
 
-  OPENSK_ROOT="$OPENSK_ROOT" python3 - "$REPO_ROOT" "$dest" <<'PYTHON'
+  OPENSK_ROOT="$OPENSK_ROOT" "$PYTHON_BIN" - "$REPO_ROOT" "$dest" <<'PYTHON'
 import sys, tomllib
 from pathlib import Path
 root, dest = map(Path, sys.argv[1:])
@@ -39,64 +39,13 @@ sys.path.insert(0, str(root / "pi-runner/scripts"))
 from release_provenance import management_files
 rev = tomllib.loads((root / "pi-runner/Cargo.toml").read_text())["dependencies"]["opensk"]["rev"]
 for name, data in management_files(root, rev, False).items():
-    if name.startswith("tools/"):
-        target = dest / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+    target = dest / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
 PYTHON
-  chmod +x "$dest/tools/gen_key_materials.sh"
-
-  for cdir in crypto_data_mldsa44_p256 crypto_data_p521 crypto_data_mldsa44 crypto_data_mldsa65 crypto_data_mldsa87; do
-    if [[ -d "${OPENSK_ROOT}/${cdir}" ]]; then
-      rsync -a --exclude '.DS_Store' "${OPENSK_ROOT}/${cdir}/" "${dest}/${cdir}/"
-    fi
-  done
-
-  # Pre-encode ckey.cbor + fidont_cert.der for classical P-256 and P-521 directories
-  # so fidont-provision-store works offline inside minimal VMs without Python or OpenSSL.
-  "${PYTHON_BIN}" - "${dest}" <<'PY'
-import pathlib, sys
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from fido2 import cbor
-
-root = pathlib.Path(sys.argv[1])
-for subdir in ("crypto_data_mldsa44_p256", "crypto_data_p521"):
-    d = root / subdir
-    key_path = d / "fidont.key"
-    cert_path = d / "fidont_cert.pem"
-    if not (key_path.is_file() and cert_path.is_file()):
-        continue
-    priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
-    (d / "fidont_cert.der").write_bytes(cert.public_bytes(serialization.Encoding.DER))
-    if isinstance(priv, ec.EllipticCurvePrivateKey):
-        if isinstance(priv.curve, ec.SECP256R1):
-            raw_scalar = priv.private_numbers().private_value.to_bytes(32, "big")
-            (d / "ckey.cbor").write_bytes(raw_scalar)
-        elif isinstance(priv.curve, ec.SECP384R1):
-            raw_scalar = priv.private_numbers().private_value.to_bytes(48, "big")
-            (d / "ckey.cbor").write_bytes(cbor.encode([-35, raw_scalar]))
-        elif isinstance(priv.curve, ec.SECP521R1):
-            raw_scalar = priv.private_numbers().private_value.to_bytes(66, "big")
-            (d / "ckey.cbor").write_bytes(cbor.encode([-36, raw_scalar]))
-PY
-
-  if [[ -d "${OPENSK_ROOT}/crypto_data_enterprise" ]]; then
-    mkdir -p "${dest}/crypto_data_enterprise"
-    cp "${OPENSK_ROOT}/crypto_data_enterprise/"enterprise_root_ca*.pem "${dest}/crypto_data_enterprise/" 2>/dev/null || true
-    cp "${OPENSK_ROOT}/crypto_data_enterprise/gen_enterprise_key.py" "${dest}/crypto_data_enterprise/" 2>/dev/null || true
-    cp "${OPENSK_ROOT}/crypto_data_enterprise/fidont_ext.cnf" "${dest}/crypto_data_enterprise/" 2>/dev/null || true
-  fi
-
-  if [[ -d "${REPO_ROOT}/metadata" ]]; then
-    rsync -a --exclude '.DS_Store' "${REPO_ROOT}/metadata/" "${dest}/metadata/"
-  fi
-
-  if [[ -f "${REPO_ROOT}/bin/fidont-vm" ]]; then
-    cp "${REPO_ROOT}/bin/fidont-vm" "${dest}/bin/fidont-vm"
-    chmod +x "${dest}/bin/fidont-vm"
+  chmod +x "$dest/tools/gen_key_materials.sh" "$dest/bin/fidont-vm"
+  if [[ -f "$dest/crypto_data_enterprise/gen_enterprise_key.py" ]]; then
+    chmod +x "$dest/crypto_data_enterprise/gen_enterprise_key.py"
   fi
 }
 
@@ -114,12 +63,18 @@ fi
 BUNDLE_DIR="${STAGE_DIR}/fidont-pi-bundle"
 mkdir -p "${BUNDLE_DIR}/pi-runner"
 
-rsync -a \
-  --exclude '/bin/' --exclude '__pycache__/' --exclude 'target/' \
-  --exclude 'vendor/' \
-  --exclude '.cargo/' \
-  --exclude '.DS_Store' \
-  "${SCRIPT_DIR}/" "${BUNDLE_DIR}/pi-runner/"
+"${PYTHON_BIN}" - "$REPO_ROOT" "$BUNDLE_DIR" <<'PYTHON'
+import shutil, sys
+from pathlib import Path
+root, bundle = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root / "pi-runner/scripts"))
+from release_provenance import source_files, file_record
+extras = ("README.md", "utm/README.md", "utm/build-utm-image.sh", "utm/create-utm-vm.py")
+for name in [*source_files(root), *("pi-runner/" + n for n in extras)]:
+    file_record(root / name)
+    (bundle / name).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / name, bundle / name)
+PYTHON
 
 # Preserve Cargo.toml and Cargo.lock intact and vendor all crates.io + pinned git dependencies
 # so offline builds succeed deterministically via `cargo build --locked --offline`.

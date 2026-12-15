@@ -131,12 +131,94 @@ find_usbip_vudc() {
   return 1
 }
 
+LOOPBACK_RECORD=/run/fidont-usbip-loopback
+USBIP_PID=/run/fidont-usbipd.pid
+
+# Match the complete endpoint, including the virtual controller name.
+loopback_port() {
+  usbip port | awk -v endpoint="usbip://127.0.0.1:3240/$1" '
+    /^Port [0-9]+:/ { port=$2; sub(/:$/, "", port) }
+    $NF == endpoint && port != "" { print port }
+  '
+}
+
+owned_loopback() {
+  local port controller
+  [[ -f "$LOOPBACK_RECORD" ]] || return 1
+  read -r port controller < "$LOOPBACK_RECORD" || return 1
+  [[ "$port" =~ ^[0-9]+$ && "$controller" == usbip-vudc* ]] || return 1
+  [[ "$controller" == "$1" ]] || return 1
+  local current
+  current="$(loopback_port "$controller")" || return 1
+  [[ "$current" == "$port" ]] || return 1
+  echo "$port"
+}
+
 detach_vhci_loopback() {
-  if command -v usbip >/dev/null 2>&1; then
-    { usbip port 2>/dev/null || true; } | awk '/^Port [0-9]+:/{gsub(":","",$2); print $2}' | while read -r p; do
-      usbip detach -p "$p" >/dev/null 2>&1 || true
-    done
+  local port controller
+  [[ -f "$LOOPBACK_RECORD" && -f "$TARGET_UDC_FILE" ]] || return 0
+  controller="$(cat "$TARGET_UDC_FILE")"
+  if port="$(owned_loopback "$controller")"; then
+    usbip detach -p "$port" || return 1
+    rm -f "$LOOPBACK_RECORD"
   fi
+}
+
+attach_loopback() {
+  local port
+  usbip attach -r 127.0.0.1 -d "$1" || return 1
+  port="$(loopback_port "$1")" || return 1
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s\n' "$port" "$1" > "$LOOPBACK_RECORD"
+}
+
+stop_owned_usbipd() {
+  local pid
+  [[ -s "$USBIP_PID" ]] || return 0
+  pid="$(cat "$USBIP_PID")"
+  if [[ "$pid" =~ ^[1-9][0-9]+$ && -r "/proc/$pid/cmdline" ]] &&
+     [[ "$(readlink "/proc/$pid/exe")" == "$(readlink -f "$(command -v usbipd)")" ]] &&
+     tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fx -- "--pid=$USBIP_PID" >/dev/null; then
+    kill "$pid"
+  fi
+  rm -f "$USBIP_PID"
+}
+
+unbind_udc() {
+  local bound
+  [[ -e "$GADGET_DIR/UDC" ]] || return 0
+  bound="$(cat "$GADGET_DIR/UDC")" || return 1
+  if [[ -n "$bound" ]]; then
+    detach_vhci_loopback || return 1
+    echo "" > "$GADGET_DIR/UDC"
+  fi
+}
+
+recover_mode() {
+  local bound
+  if [[ ! -e "$GADGET_DIR" ]]; then
+    [[ -x "${GADGET_DIR%/*}" ]] || return 1
+    echo stopped
+    return
+  fi
+  bound="$(cat "$GADGET_DIR/UDC")" || return 1
+  case "$bound" in
+    "") echo stopped ;;
+    dummy_udc*) echo virtualhere ;;
+    usbip-vudc*)
+      if owned_loopback "$bound" >/dev/null; then
+        echo virtualhere
+      elif [[ "$(cat "$TARGET_UDC_FILE")" == "$bound" &&
+              "$(cat "$NEED_EXPORT_FILE")" == true &&
+              "$(cat "$NEED_LOOPBACK_FILE")" == false ]] && usbipd_is_running; then
+        echo usbip
+      else
+        echo "Cannot establish active USB/IP mode" >&2
+        return 1
+      fi ;;
+    *) [[ "$bound" == "$(find_hardware_udc)" ]] || return 1
+       echo gadget ;;
+  esac
 }
 
 ensure_vh_config() {
@@ -155,7 +237,7 @@ vh_is_running() {
 }
 
 usbipd_is_running() {
-  pgrep -f "usbipd" >/dev/null 2>&1
+  pgrep -x usbipd >/dev/null 2>&1
 }
 
 vh_start() {
@@ -188,7 +270,14 @@ vh_stop() {
   if command -v rc-service >/dev/null 2>&1 && [[ -x /etc/init.d/virtualhere ]]; then
     rc-service virtualhere stop 2>/dev/null || true
   fi
-  pkill -f "vhusbd" 2>/dev/null || true
+  # Only stop a standalone server using the configured binary and config.
+  local pid
+  for pid in $(pgrep -x "$(basename "$VH_BIN")" || true); do
+    if [[ "$(readlink "/proc/$pid/exe")" == "$(readlink -f "$VH_BIN")" ]] &&
+       tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fx -- "$VH_CFG" >/dev/null; then
+      kill "$pid"
+    fi
+  done
   sleep 0.3
   echo "VirtualHere server stopped."
 }
@@ -204,7 +293,7 @@ vh_restart() {
     detach_vhci_loopback
     usbip_start >/dev/null
     sleep 0.3
-    usbip attach -r 127.0.0.1 -d "$cur_udc" || true
+    attach_loopback "$cur_udc"
   elif [[ "$cur_mode" == "virtualhere" && "$cur_udc" == dummy_udc* ]]; then
     echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true
     sleep 0.3
@@ -222,7 +311,7 @@ usbip_start() {
   modprobe usbip-core 2>/dev/null || true
   modprobe usbip-vudc 2>/dev/null || true
   if ! usbipd_is_running; then
-    usbipd -D --device
+    usbipd -D --device --pid="$USBIP_PID"
     sleep 0.3
   fi
   echo "usbipd (--device) listening on TCP :3240."
@@ -230,7 +319,7 @@ usbip_start() {
 
 usbip_stop() {
   detach_vhci_loopback
-  pkill -f "usbipd" 2>/dev/null || true
+  stop_owned_usbipd
   sleep 0.2
   echo "usbipd stopped."
 }
@@ -244,14 +333,14 @@ usbip_restart() {
   if [[ "$cur_mode" == "virtualhere" && "$cur_udc" == usbip-vudc* ]]; then
     modprobe vhci-hcd 2>/dev/null || true
     sleep 0.3
-    usbip attach -r 127.0.0.1 -d "$cur_udc" || true
+    attach_loopback "$cur_udc"
   fi
   echo "usbipd restarted."
 }
 
 teardown_gadget() {
   detach_vhci_loopback
-  pkill -f "usbipd.*--device" 2>/dev/null || true
+  stop_owned_usbipd
 
   if [[ -f "$GADGET_DIR/UDC" ]]; then
     echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true
@@ -357,16 +446,16 @@ bind_udc_now() {
       echo "Error: 'usbip' tools are required for usbip-vudc loopback." >&2
       return 1
     fi
-    usbipd_is_running || usbipd -D --device
+    usbipd_is_running || usbipd -D --device --pid="$USBIP_PID"
     sleep 0.4
     detach_vhci_loopback
-    usbip attach -r 127.0.0.1 -d "$udc"
+    attach_loopback "$udc"
   elif [[ "$need_export" == "true" ]]; then
     if ! command -v usbipd >/dev/null 2>&1; then
       echo "Error: 'usbipd' is required for direct USB/IP mode." >&2
       return 1
     fi
-    usbipd_is_running || usbipd -D --device
+    usbipd_is_running || usbipd -D --device --pid="$USBIP_PID"
   fi
 
   if profile_has_hid "$profile"; then
@@ -507,10 +596,10 @@ power_cycle() {
   fi
   echo "$udc" > "$GADGET_DIR/UDC"
   if [[ "$udc" == usbip-vudc* ]]; then
-    usbipd_is_running || usbipd -D --device
+    usbipd_is_running || usbipd -D --device --pid="$USBIP_PID"
     if [[ "$mode" == "virtualhere" ]]; then
       sleep 0.3
-      usbip attach -r 127.0.0.1 -d "$udc"
+      attach_loopback "$udc"
     fi
   fi
   profile_has_hid "$profile" && wait_for_hidg0 || true
@@ -546,9 +635,19 @@ case "$CMD" in
     require_root "$@"
     start_mode "$CMD"
     ;;
+  unbind-udc)
+    require_root "$@"
+    unbind_udc
+    ;;
   bind-udc)
     require_root "$@"
     bind_udc_now
+    ;;
+  recover-mode)
+    require_root "$@"
+    ensure_configfs "$(get_active_profile)"
+    grep -qs " /sys/kernel/config configfs " /proc/mounts || exit 1
+    recover_mode
     ;;
   verify-mode)
     expected="${2:-}"
@@ -568,7 +667,7 @@ case "$CMD" in
       virtualhere)
         vh_is_running || exit 1
         if [[ "$(cat "$NEED_LOOPBACK_FILE")" == true ]]; then
-          usbipd_is_running && usbip port | grep -F "127.0.0.1" >/dev/null || exit 1
+          usbipd_is_running && owned_loopback "$bound" >/dev/null || exit 1
         fi
         ;;
       *) exit 1 ;;

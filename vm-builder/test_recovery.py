@@ -71,6 +71,18 @@ class Recovery(unittest.TestCase):
         (backup / "plan.json").write_text(json.dumps(plan))
         state.apply(self.root, backup, False)
         self.assertEqual(scp.read_bytes(), b"candidate.scp")
+        for name in ("candidate.scp", "candidate.bin"):
+            staged = backup / name
+            for damage in (None, b"corrupt"):
+                if damage is None:
+                    staged.unlink()
+                else:
+                    staged.write_bytes(damage)
+                with self.assertRaisesRegex(ValueError, "Cannot remove"):
+                    state.apply(self.root, backup, True)
+                self.assertEqual(scp.read_bytes(), b"candidate.scp")
+                self.assertEqual(self.store.read_bytes(), b"candidate.bin")
+                staged.write_bytes(name.encode())
         scp.write_bytes(b"changed")
         with self.assertRaises(ValueError):
             state.apply(self.root, backup, True)

@@ -398,7 +398,10 @@ impl PiEnv {
     }
 
     /// Read the VM profile without persisting any startup changes to the image.
-    pub fn offline_metadata(store: Store<BufferStorage>) -> std::io::Result<String> {
+    pub fn offline_metadata(
+        store: Store<BufferStorage>,
+        verified_issuer: Option<Vec<u8>>,
+    ) -> std::io::Result<String> {
         validate_image(&store)?;
         let control = Arc::new(ControlState::new(
             UpMode::Interactive,
@@ -413,9 +416,12 @@ impl PiEnv {
         )?;
         env.store = store;
         control.publish_authenticator(&mut opensk::Ctap::new(env), None);
-        control
-            .mds3_metadata_json()
-            .ok_or_else(|| image_error("GetInfo unavailable"))
+        let state = control.committed_state();
+        let info = state.get_info.ok_or_else(|| image_error("GetInfo unavailable"))?;
+        let profile = verified_issuer
+            .map(crate::attestation::BatchProfile::External)
+            .unwrap_or(state.profile);
+        Ok(crate::metadata::metadata_for_profile(&info, &profile))
     }
 
     /// OpenSK may perform several inserts and deletes per logical update. Only

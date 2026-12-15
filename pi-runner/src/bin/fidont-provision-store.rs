@@ -130,7 +130,7 @@ fn describe_batch(cert_bytes: &[u8]) -> String {
 
 // Optional offline import. Only bind a single explicitly supplied issuer after
 // OpenSSL verifies the active leaf against that issuer without system roots.
-fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
+fn verify_root(store: &OfflineStore, path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
     use sha2::{Digest, Sha256};
     use std::process::{Command, Stdio};
     let batch = store
@@ -166,6 +166,7 @@ fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
     let mut child = Command::new("openssl")
         .args(["verify", "-trusted"])
         .arg(path)
+        .stdout(Stdio::null())
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -190,9 +191,13 @@ fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
     if !child.wait().map_err(|e| e.to_string())?.success() || result.is_err() {
         return Err("issuer verification failed".into());
     }
-    let mut value = Sha256::digest(cert).to_vec();
+    Ok((Sha256::digest(cert).to_vec(), root.stdout))
+}
+
+fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
+    let (mut value, der) = verify_root(store, path)?;
     value.extend_from_slice(b"der:");
-    value.extend_from_slice(&root.stdout);
+    value.extend_from_slice(&der);
     store
         .insert(fidont_pi::attestation::PACKED_PROFILE, &value)
         .map_err(|e| format!("{e:?}"))
@@ -226,9 +231,16 @@ fn main() {
         let path = std::env::args_os().nth(2).expect("--metadata STORE");
         let image = OfflineStore::open(Path::new(&path)).expect("cannot read VM store");
         assert!(image.store.storage().num_pages() >= 16, "VM store required");
+        let issuer = std::env::args_os().nth(3).map(|flag| {
+            assert_eq!(flag, "--root-pem");
+            let root = std::env::args_os().nth(4).expect("--root-pem PATH");
+            verify_root(&image, Path::new(&root))
+                .expect("VM packed root mismatch")
+                .1
+        });
         println!(
             "{}",
-            fidont_pi::env::PiEnv::offline_metadata(image.store)
+            fidont_pi::env::PiEnv::offline_metadata(image.store, issuer)
                 .expect("cannot generate VM metadata")
         );
         return;

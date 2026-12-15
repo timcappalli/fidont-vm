@@ -157,10 +157,12 @@ It verifies the bound USB interfaces before saving settings. Failure triggers
 an attempt to restore the previous runtime profile.
 
 For a provisioned VM store, check the distributed statements from pi-runner with
-`fidont-provision-store --metadata STORE | python3 -B scripts/vm_metadata.py`.
+`fidont-provision-store --metadata STORE --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem | python3 -B scripts/vm_metadata.py`.
 The helper initializes a copy in memory. Add `--write` to the Python command
-to refresh stable fields from a representative VM. Review the template roots
-and trust anchors separately. Per-request encrypted fields are excluded.
+to refresh stable fields from a representative VM. The helper checks the packed leaf against the supplied issuer. The checker
+compares both root fingerprints and the separate MTC anchor files. Runtime
+metadata retains the current credential capacity. Distributed statements omit
+that count and per-request encrypted fields.
 
 A first deployment stages a missing store or SCP identity in the protected
 backup directory before startup. Recovery removes a newly created live file

@@ -1,5 +1,6 @@
 """Offline regression tests for package-all.py using disposable builder outputs."""
 import lzma
+import shutil
 import importlib.util
 import json
 from pathlib import Path
@@ -108,6 +109,19 @@ class ReleaseTests(unittest.TestCase):
         live = json.loads((folder / "fidont_mds3_metadata.json").read_text())
         live["authenticatorGetInfo"]["encIdentifier"] = "per-request"
         check(folder, live)
+        live["authenticatorGetInfo"]["remainingDiscoverableCredentials"] = 1
+        check(folder, live)
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = shutil.copytree(folder, Path(tmp) / "metadata")
+            path = copy / "fidont_mds3_metadata.json"
+            for key in ("attestationRootCertificates", "mtcTrustAnchors"):
+                bad = dict(live)
+                del bad[key]
+                with self.assertRaisesRegex(ValueError, "provisioned VM"):
+                    check(folder, bad)
+                path.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, "fidont_mds3_metadata"):
+                    check(copy, live, write=True)
         live["authenticatorGetInfo"]["firmwareVersion"] += 1
         with self.assertRaises(ValueError):
             check(folder, live)
@@ -244,6 +258,13 @@ class ReleaseTests(unittest.TestCase):
             (self.dist / name).write_bytes(content)
             self.records[name] = file_record(self.dist / name)
         self.assertTrue(pack()["provenance_verified"])
+        for name in ("pi-runner/local-notes.zip", "crypto_data_enterprise/local.key", "extra.txt"):
+            extra = root / name
+            extra.parent.mkdir(exist_ok=True)
+            extra.write_bytes(b"unrelated")
+            with self.assertRaisesRegex(RuntimeError, "Unexpected bundle files"):
+                pack()
+            extra.unlink()
         for executable in (root / "bin").iterdir():
             executable.chmod(0o644)
             with self.assertRaisesRegex(RuntimeError, "executable mode"):

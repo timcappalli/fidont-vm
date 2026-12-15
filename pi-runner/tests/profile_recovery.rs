@@ -288,11 +288,7 @@ fn legacy_approvals_follow_one_request_and_expire_on_reset() {
     assert_eq!(c.poll_u2f(a, [8; 32], true), Some(UpDecision::Approve));
     assert_eq!(c.poll_u2f(a, [8; 32], true), None);
     assert_eq!(c.poll_u2f(CcidU2f, [8; 32], false), None);
-    c.begin_request(CcidU2f, Some([8; 32]));
-    assert_eq!(
-        c.poll_u2f(CcidU2f, [8; 32], true),
-        Some(UpDecision::Approve)
-    );
+    assert_eq!(c.poll_u2f(CcidU2f, [8; 32], true), None);
     for owner in [a, CcidU2f] {
         c.begin_request(owner, Some([8; 32]));
         c.approve_up("test");
@@ -327,4 +323,23 @@ fn strict_replacements_and_idempotent_toggles() {
     let (_, cred, ps) = c.take_algorithms((vec![], vec![])).unwrap();
     assert_eq!(cred, vec![-35, -7]);
     assert!(all.iter().all(|a| ps.contains(a)));
+}
+
+#[test]
+fn renewed_prompt_honors_decline_without_replaying_an_approval() {
+    use fidont_pi::control::{PresenceOwner::*, UpDecision};
+    let c = ControlState::new(UpMode::Interactive, 0, false, PathBuf::new());
+    for owner in [HidU2f([1; 4]), CcidU2f] {
+        for timer_consumed in [false, true] {
+            c.begin_request(owner, Some([8; 32]));
+            c.approve_up("test");
+            if timer_consumed {
+                assert_eq!(c.poll_u2f(owner, [8; 32], false), None);
+            }
+            c.begin_request(owner, Some([8; 32]));
+            c.decline_up("test");
+            assert_eq!(c.poll_u2f(owner, [8; 32], true), Some(UpDecision::Decline));
+            assert_eq!(c.poll_u2f(owner, [8; 32], true), None);
+        }
+    }
 }

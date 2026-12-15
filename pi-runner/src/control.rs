@@ -834,6 +834,10 @@ impl ControlState {
         if state.waiting == Some(owner) && state.request == request {
             return;
         }
+        // A renewed prompt supersedes only this request's old decision.
+        if let Some(digest) = request {
+            state.legacy_decisions.retain(|(o, r, _, _)| *o != owner || *r != digest);
+        }
         state.request = request;
         state.waiting = Some(owner);
         state.decision = None;
@@ -926,13 +930,11 @@ impl ControlState {
             .iter()
             .position(|(o, r, _, _)| *o == owner && *r == request)
         {
-            // OpenSK has one shared prompt timer. If a different channel
-            // consumed it, let this retry renew it before granting presence.
-            let result = state.legacy_decisions[i].3;
+            // An approval cannot outlive OpenSK's shared presence timer.
+            let result = state.legacy_decisions.remove(i).unwrap().3;
             if result == UpDecision::Approve && !needs_up {
                 return None;
             }
-            state.legacy_decisions.remove(i);
             if state.waiting == Some(owner) && state.request == Some(request) {
                 state.waiting = None;
                 state.decision = None;
@@ -1013,21 +1015,35 @@ impl ControlState {
 
     /// Asks `spawn_ccid_ffs_worker` to close `/dev/ffs-ccid/ep0..ep3` before `fidont-usb-gadget.sh`
     /// tears down and recreates FunctionFS, returning an RAII guard that re-enables CCID on drop.
-    fn pause_ccid_for_gadget_reconfig(&self) -> CcidReleaseGuard<'_> {
+    fn pause_ccid_for_gadget_reconfig(&self) -> Result<CcidReleaseGuard<'_>, String> {
         self.ccid_release_requested.store(true, Ordering::SeqCst);
+        let guard = CcidReleaseGuard { control: self };
+        // FunctionFS can block inside an endpoint transfer despite O_NONBLOCK.
+        // Disconnect the controller first so the kernel completes pending I/O.
+        if self.ccid_fds_open.load(Ordering::SeqCst) {
+            self.run_gadget_subcmd("unbind-udc")?;
+        }
         let deadline = Instant::now() + Duration::from_millis(1500);
         while self.ccid_fds_open.load(Ordering::SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        CcidReleaseGuard { control: self }
+        if self.ccid_fds_open.load(Ordering::SeqCst) {
+            return Err("CCID endpoints still open".into());
+        }
+        Ok(guard)
     }
 
     pub fn switch_usb_mode(&self, mode: &str) -> Result<String, String> {
         if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
             return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
         }
-        let previous = fs::read_to_string("/run/fidont-usb-mode")
-            .map_err(|e| format!("Cannot read current USB mode: {e}"))?;
+        let previous = match fs::read_to_string("/run/fidont-usb-mode") {
+            Ok(mode) => mode,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.run_gadget_subcmd("recover-mode")?
+            }
+            Err(e) => return Err(format!("Cannot read current USB mode: {e}")),
+        };
         let previous = match previous.trim() {
             "stopped" => "stop",
             m => m,
@@ -1040,10 +1056,7 @@ impl ControlState {
             |target| {
                 self.cold_boot_requested.store(true, Ordering::SeqCst);
                 {
-                    let _guard = self.pause_ccid_for_gadget_reconfig();
-                    if self.ccid_fds_open.load(Ordering::SeqCst) {
-                        return Err("CCID endpoints still open".into());
-                    }
+                    let _guard = self.pause_ccid_for_gadget_reconfig()?;
                     self.run_gadget_subcmd(target)?;
                 }
                 for _ in 0..40 {
@@ -1110,10 +1123,7 @@ impl ControlState {
             |target| {
                 self.cold_boot_requested.store(true, Ordering::SeqCst);
                 let output = {
-                    let _guard = self.pause_ccid_for_gadget_reconfig();
-                    if self.ccid_fds_open.load(Ordering::SeqCst) {
-                        return Err("CCID endpoints still open".into());
-                    }
+                    let _guard = self.pause_ccid_for_gadget_reconfig()?;
                     Command::new(&self.gadget_script)
                         .args(["set-profile", target])
                         .output()
@@ -3209,4 +3219,17 @@ fn transport_rollback_and_stop_preserve_boot_mode() {
         "FIDONT_USB_PROFILE=hid\nFIDONT_USB_MODE=usbip\n"
     );
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_unbind_releases_ccid_guard() {
+    let control = ControlState::new(UpMode::Interactive, 0, false, PathBuf::new());
+    control.ccid_fds_open.store(true, Ordering::SeqCst);
+    assert!(control.pause_ccid_for_gadget_reconfig().is_err());
+    assert!(!control.ccid_release_requested.load(Ordering::SeqCst));
+    control.ccid_fds_open.store(false, Ordering::SeqCst);
+    let guard = control.pause_ccid_for_gadget_reconfig().unwrap();
+    assert!(control.ccid_release_requested.load(Ordering::SeqCst));
+    drop(guard);
+    assert!(!control.ccid_release_requested.load(Ordering::SeqCst));
 }

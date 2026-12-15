@@ -15,6 +15,11 @@ PROFILE = {
 }
 
 
+METADATA = ("fidont_mds3_metadata.json", "enterprise_mtc_trust_anchor.json",
+            "mtc_batch_trust_anchor.json", "metadata_mldsa_all_mtc.json",
+            "metadata_mldsa44_mtc.json", "metadata_mldsa65_mtc.json", "metadata_mldsa87_mtc.json")
+
+
 def management_files(root, rev, pi):
     """Read tools from Git objects at the Cargo pin, ignoring worktree edits."""
     import os
@@ -35,11 +40,41 @@ def management_files(root, rev, pi):
             continue
     else:
         raise RuntimeError(f"Missing OpenSK management tools at {rev}")
+    # Only ship the documented test identities from the pinned Git object.
+    # No local CA databases, generated credentials or worktree files.
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    for group in ("mldsa44_p256", "p521", "mldsa44", "mldsa65", "mldsa87", "enterprise"):
+        folder = "crypto_data_" + group
+        allowed = {"aaguid.txt", "fidont.key", "fidont_cert.pem", "fidont_cert.der",
+                   "fidont_lms_cert.pem", "fidont_mldsa87ca_cert.pem", "fidont_ext.cnf",
+                   "ca/root-ca.pem", "ca/signing-ca.pem", "ecparams.pem", "mtc_trust_anchor.json"}
+        if group == "enterprise":
+            allowed = {"enterprise_root_ca.pem", "enterprise_root_ca_es384.pem",
+                       "enterprise_root_ca_rsa4096.pem", "gen_enterprise_key.py", "fidont_ext.cnf"}
+        tracked = subprocess.check_output(["git", "-C", repo, "ls-tree", "-r", "--name-only",
+                                           rev, "--", folder], text=True).splitlines()
+        for name in tracked:
+            if name.removeprefix(folder + "/") in allowed:
+                files[name] = subprocess.check_output(["git", "-C", repo, "show", f"{rev}:{name}"])
+        if group in ("mldsa44_p256", "p521"):
+            key = serialization.load_pem_private_key(files[folder + "/fidont.key"], password=None)
+            cert = x509.load_pem_x509_certificate(files[folder + "/fidont_cert.pem"])
+            if not isinstance(key, ec.EllipticCurvePrivateKey) or key.public_key() != cert.public_key():
+                raise RuntimeError(f"Invalid pinned test identity in {folder}")
+            size = (key.key_size + 7) // 8
+            # P-256 is raw. P-521 uses CBOR [-36, bstr(66)].
+            prefix = {"secp256r1": b"", "secp521r1": bytes.fromhex("8238235842")}[key.curve.name]
+            files[folder + "/ckey.cbor"] = prefix + key.private_numbers().private_value.to_bytes(size, "big")
+            files[folder + "/fidont_cert.der"] = cert.public_bytes(serialization.Encoding.DER)
     files["tools/requirements.txt"] = b"colorama\ncryptography\nfido2\nhid\ntqdm\n"
-    for name in ["README.md", "bin/fidont-vm", *[p.relative_to(root).as_posix()
-                 for p in (root / "metadata").rglob("*") if p.is_file() and p.name != ".DS_Store"]]:
+    for name in ["README.md", "bin/fidont-vm", *("metadata/" + n for n in METADATA)]:
         files[name] = (root / name).read_bytes()
     if pi:
+        for extra in ("README.md", "utm/README.md", "utm/build-utm-image.sh", "utm/create-utm-vm.py"):
+            name = "pi-runner/" + extra
+            files[name] = (root / name).read_bytes()
         for unit in ("fidont-pi", "fidont-usb-gadget", "virtualhere-fidont"):
             name = f"pi-runner/systemd/{unit}.service"
             files[name] = (root / name).read_bytes()
@@ -116,8 +151,9 @@ def bundle_inventory(root):
 def source_files(root):
     root = Path(root)
     for pattern in ("pi-runner/Cargo.toml", "pi-runner/Cargo.lock", "pi-runner/build.rs",
-                    "pi-runner/rust-toolchain.toml", "pi-runner/*.sh", "pi-runner/src/**/*",
-                    "pi-runner/systemd/**/*", "pi-runner/tests/**/*", "pi-runner/scripts/**/*", "metadata/*.json"):
+                    "pi-runner/rust-toolchain.toml", "pi-runner/install-pi5.sh", "pi-runner/package-bundle.sh",
+                    "pi-runner/src/**/*.rs", "pi-runner/systemd/*.service", "pi-runner/tests/*.rs",
+                    "pi-runner/scripts/*.py", "pi-runner/scripts/*.sh", *("metadata/" + n for n in METADATA)):
         for p in root.glob(pattern):
             if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store":
                 yield p.relative_to(root).as_posix()
