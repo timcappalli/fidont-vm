@@ -25,7 +25,10 @@ class ReleaseTests(unittest.TestCase):
         runner = ROOT / "pi-runner"
         cargo = tomllib.loads((runner / "Cargo.toml").read_text())
         tool = tomllib.loads((runner / "rust-toolchain.toml").read_text())
+        self.vendor = {"pi-runner/.cargo/config.toml": b"config", "pi-runner/vendor/example/lib.rs": b"source"}
+        vendor_sha = pkg.vendor_digest({k: {"sha256": pkg.hashlib.sha256(v).hexdigest()} for k, v in self.vendor.items()})
         self.source = {
+            "vendor_sha256": vendor_sha,
             "source_sha256": source_digest(ROOT), "source_dirty": False,
             "fidont_vm_version": cargo["package"]["version"],
             "fidont_vm_commit": "a" * 40,
@@ -34,7 +37,7 @@ class ReleaseTests(unittest.TestCase):
             "cargo_lock_sha256": pkg.sha256_file(runner / "Cargo.lock"),
         }
         self.app = {"version": self.source["fidont_vm_version"], "build": {
-            "source_sha256": self.source["source_sha256"],
+            "source_sha256": self.source["source_sha256"], "vendor_sha256": vendor_sha,
             "fidont_commit": self.source["fidont_vm_commit"],
             "opensk_commit": self.source["opensk_commit"],
             "rust_toolchain": self.source["rust_toolchain"],
@@ -49,16 +52,22 @@ class ReleaseTests(unittest.TestCase):
         for p in (self.disk, self.compressed, self.vmdk, self.dist / "fidont-ctap23-arm64-stream.vmdk",
                   self.dist / "fidont-provision-store-linux-arm64"):
             p.write_bytes(p.name.encode())
+        self.helpers = {arch: {k: self.source[k] for k in ("fidont_vm_commit","source_sha256","vendor_sha256","rust_toolchain")}
+                        | {"target": target} for arch, target in pkg.TARGETS.items()}
+        (self.dist / "fidont-provision-store-linux-arm64").write_bytes(self.helper("arm64"))
         self.compressed.write_bytes(lzma.compress(self.disk.read_bytes()))
         self.records = {p.name: file_record(p) for p in self.dist.iterdir()}
         self.builder = {
-            **self.source, "artifacts": self.records, "applications": {"arm64": self.app},
+            **self.source, "helpers": self.helpers, "artifacts": self.records, "applications": {"arm64": self.app},
             "source_archive_sha256": "c"*64,
             "base_images": {"arm64": {"verified": True, "base_image_sha256": "e"*64}},
         }
         self.ova.write_bytes(b"converted")
         self.receipts = {}
         self.bind(self.ova, self.vmdk)
+
+    def helper(self, arch):
+        return b"FIDONT_PROVISION_IDENTITY=" + json.dumps(self.helpers[arch]).encode() + b"\0"
 
     def bind(self, output, disk):
         self.receipts[output.name] = {**file_record(output), "source_image": {"name": disk.name, **file_record(disk)}}
@@ -67,10 +76,24 @@ class ReleaseTests(unittest.TestCase):
     def run_manifest(self, *files, **kwargs):
         (self.dist / "BUILD_PROVENANCE.json").write_text(json.dumps(self.builder))
         with (patch.object(pkg, "run_capture", return_value=self.source["fidont_vm_commit"]),
+              patch.object(pkg, "locked_vendor_digest", return_value=self.source["vendor_sha256"]),
               patch.object(pkg, "dirty_tree", return_value=kwargs.pop("dirty", False)),
               patch.object(pkg, "run_cargo_audit", return_value={"status": "passed"})):
             path, _ = pkg.write_release_manifest(ROOT, self.dist, list(files), **kwargs)
         return json.loads(path.read_text())
+
+    def test_audit_requires_complete_clean_result(self):
+        good = {"database": {"advisory-count": 1}, "vulnerabilities": {"count": 0, "found": False, "list": []}}
+        with patch.object(pkg.shutil, "which", return_value="cargo-audit"), patch.object(pkg.subprocess, "run") as run:
+            result = run.return_value
+            result.returncode = 0
+            result.stdout = json.dumps(good)
+            self.assertEqual(pkg.run_cargo_audit(self.disk, False)["status"], "passed")
+            for data in ("", "bad", "{}", "[]", json.dumps(good | {"database": {}}),
+                         json.dumps(good | {"vulnerabilities": {"found": True, "count": 0, "list": []}})):
+                result.stdout = data
+                with self.assertRaises(RuntimeError):
+                    pkg.run_cargo_audit(self.disk, False)
 
     def test_release_policy(self):
         with self.assertRaisesRegex(RuntimeError, "clean checkout"):
@@ -96,6 +119,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(manifest["artifacts"][1]["source_image"]["sha256"], pkg.sha256_file(self.vmdk))
         self.assertEqual(manifest["artifacts"][0]["application"], self.app)
         statement = json.loads((self.dist / "PROVENANCE.intoto.jsonl").read_text())
+        self.assertIn({"name": "SBOM.cdx.json", "digest": {"sha256": pkg.sha256_file(self.dist / "SBOM.cdx.json")}}, statement["subject"])
         self.assertEqual(statement["predicate"]["buildDefinition"]["externalParameters"]["artifact_provenance"],
                          manifest["artifacts"])
 
@@ -164,12 +188,24 @@ class ReleaseTests(unittest.TestCase):
         root = self.dist / "fidont-pi-bundle"
         (root / "pi-runner").mkdir(parents=True)
         (root / "bin").mkdir()
+        fake = {"README.md": b"readme", "bin/fidont-vm": b"cli", "tools/configure.py": b"code"}
+        fake.update({n: (ROOT / n).read_bytes() for n in source_files(ROOT) if n.startswith("metadata/")})
+        mock = patch.object(pkg, "management_files", return_value=fake)
+        mock.start()
+        self.addCleanup(mock.stop)
+        for name, data in fake.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(data)
+        (root / "bin/fidont-vm").chmod(0o755)
         for name in source_files(ROOT):
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes((ROOT / name).read_bytes())
+        for name, content in self.vendor.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(content)
         (root / "bin/fidont-pi").write_bytes(self.exe.read_bytes())
         for arch in pkg.TARGETS:
-            (root / f"bin/fidont-provision-store-linux-{arch}").write_bytes(b"helper")
+            (root / f"bin/fidont-provision-store-linux-{arch}").write_bytes(self.helper(arch))
         prov = {**self.source, "target_arch": "aarch64", "bundle_kind": "release",
                 "prebuilt_binaries_verified": True, "application": self.app}
         archive = self.dist / "fidont-pi-bundle.tar.gz"
@@ -185,6 +221,31 @@ class ReleaseTests(unittest.TestCase):
             pack()
         prov["fidont_pi_arm64_sha256"] = pkg.sha256_file(self.exe)
         self.assertTrue(pack()["provenance_verified"])
+        unit = root / "pi-runner/systemd/fidont-pi.service"
+        original = unit.read_bytes()
+        unit.unlink()
+        with self.assertRaises(RuntimeError):
+            pack()
+        unit.write_bytes(b"changed")
+        with self.assertRaises(RuntimeError):
+            pack()
+        unit.write_bytes(original)
+        tool = root / "tools/configure.py"
+        tool.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Incomplete management"):
+            pack()
+        tool.write_bytes(b"wrong")
+        with self.assertRaises(RuntimeError):
+            pack()
+        tool.write_bytes(fake["tools/configure.py"])
+        config = root / "pi-runner/.cargo/config.toml"
+        config.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "dependencies differ"):
+            pack()
+        config.write_bytes(b"config")
+        (root / "bin/fidont-provision-store-linux-arm64").write_bytes(self.helper("amd64"))
+        with self.assertRaisesRegex(RuntimeError, "provisioning identity"):
+            pack()
         (root / "pi-runner/src/main.rs").write_text("fn main() {}")
         with self.assertRaisesRegex(RuntimeError, "differ"):
             pack()

@@ -775,6 +775,10 @@ fn test_ctap23_smartcard_touch_up_required_keepalive_cancel_decline_and_ctap1() 
     );
     assert!(rig.control.waiting_for_up.load(Ordering::Relaxed));
 
+    rig.control.decline_up("dashboard");
+    assert!(!rig.control.waiting_for_up.load(Ordering::Relaxed));
+    assert_eq!(rig.xfr_apdu(&u2f_auth).1, sw::COMMAND_NOT_ALLOWED);
+    assert_eq!(rig.xfr_apdu(&u2f_auth).1, sw::CONDITIONS_NOT_SATISFIED);
     rig.control.approve_up("gpio-u2f-touch");
     let (u2f_body, sw_u2f_2) = rig.xfr_apdu(&u2f_auth);
     assert_eq!(sw_u2f_2, sw::SUCCESS);
@@ -1171,4 +1175,19 @@ fn stale_abort_preserves_touch() {
     assert_eq!(reply[7] & 0x40, 0x40);
     assert!(rig.control.waiting_for_up.load(Ordering::Relaxed));
     rig.power_off();
+}
+
+#[test]
+fn legacy_version_retries_while_hid_owns_ctap() {
+    let mut rig = TestRig::new(UpMode::Interactive);
+    rig.power_on();
+    rig.select_aid(aid::FIDO2);
+    let hid = start_hid_selection(&rig);
+    let version = build_extended_capdu(0, 3, 0, 0, &[], true);
+    let start = std::time::Instant::now();
+    assert_eq!(rig.xfr_apdu(&version).1, sw::CONDITIONS_NOT_SATISFIED);
+    assert!(start.elapsed() < Duration::from_millis(250));
+    rig.control.approve_up("HID test");
+    assert_eq!(hid.join().unwrap(), 0);
+    assert_eq!(rig.xfr_apdu(&version), (b"U2F_V2".to_vec(), sw::SUCCESS));
 }

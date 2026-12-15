@@ -31,25 +31,20 @@ populate_tools_and_certs() {
   local dest="$1"
   mkdir -p "${dest}/tools" "${dest}/bin"
 
-  if [[ -d "${OPENSK_ROOT}/tools" ]]; then
-    for tf in configure.py authenticator_config.py gen_key_materials.sh; do
-      if [[ -f "${OPENSK_ROOT}/tools/${tf}" ]]; then
-        cp "${OPENSK_ROOT}/tools/${tf}" "${dest}/tools/"
-      fi
-    done
-    chmod +x "${dest}/tools/gen_key_materials.sh" 2>/dev/null || true
-    if [[ -d "${OPENSK_ROOT}/tools/openssl" ]]; then
-      rsync -a --exclude '.DS_Store' "${OPENSK_ROOT}/tools/openssl/" "${dest}/tools/openssl/"
-    fi
-  fi
-
-  cat > "${dest}/tools/requirements.txt" <<'REQ'
-colorama
-cryptography
-fido2
-hid
-tqdm
-REQ
+  OPENSK_ROOT="$OPENSK_ROOT" python3 - "$REPO_ROOT" "$dest" <<'PYTHON'
+import sys, tomllib
+from pathlib import Path
+root, dest = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root / "pi-runner/scripts"))
+from release_provenance import management_files
+rev = tomllib.loads((root / "pi-runner/Cargo.toml").read_text())["dependencies"]["opensk"]["rev"]
+for name, data in management_files(root, rev, False).items():
+    if name.startswith("tools/"):
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+PYTHON
+  chmod +x "$dest/tools/gen_key_materials.sh"
 
   for cdir in crypto_data_mldsa44_p256 crypto_data_p521 crypto_data_mldsa44 crypto_data_mldsa65 crypto_data_mldsa87; do
     if [[ -d "${OPENSK_ROOT}/${cdir}" ]]; then
@@ -143,7 +138,7 @@ populate_tools_and_certs "${BUNDLE_DIR}"
 PREBUILT_VERIFIED="false"
 if [[ -n "$PREBUILT_DIR" ]]; then
   echo "==> Verifying prebuilt binaries from ${PREBUILT_DIR}..."
-  "${PYTHON_BIN}" - "${REPO_ROOT}" "${SCRIPT_DIR}" "${PREBUILT_DIR}" <<'PY'
+  "${PYTHON_BIN}" - "${REPO_ROOT}" "${SCRIPT_DIR}" "${PREBUILT_DIR}" "${BUNDLE_DIR}/pi-runner" <<'PY'
 import hashlib, json, pathlib, subprocess, sys, tomllib
 repo_root = pathlib.Path(sys.argv[1])
 pi_runner = pathlib.Path(sys.argv[2])
@@ -166,7 +161,13 @@ sys.path.insert(0, str(pi_runner / "scripts"))
 from release_provenance import check_sources, check_record, file_record, verify_binary
 from release_provenance import source_digest, dirty_tree
 expected.update(source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
+from release_provenance import vendor_tree, verify_helper, TARGETS
+expected["vendor_sha256"] = vendor_tree(pathlib.Path(sys.argv[4]))
 check_sources(prov, expected)
+for arch in TARGETS:
+    ident = verify_helper((prebuilt / f"fidont-provision-store-linux-{arch}").read_bytes(), expected, arch)
+    if prov.get("helpers", {}).get(arch) != ident:
+        raise SystemExit("Provisioning receipt mismatch")
 for fname in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64", "fidont-provision-store-linux-amd64"):
     check_record(fname, prov.get("artifacts", {}).get(fname), file_record(prebuilt / fname))
 identity = verify_binary(prebuilt / "fidont-pi-arm64", expected, "arm64")
@@ -176,11 +177,6 @@ PY
   install -m 0755 "${PREBUILT_DIR}/fidont-pi-arm64" "${BUNDLE_DIR}/bin/fidont-pi"
   install -m 0755 "${PREBUILT_DIR}/fidont-provision-store-linux-arm64" "${BUNDLE_DIR}/bin/fidont-provision-store-linux-arm64"
   install -m 0755 "${PREBUILT_DIR}/fidont-provision-store-linux-amd64" "${BUNDLE_DIR}/bin/fidont-provision-store-linux-amd64"
-  for helper in fidont-provision-store fidont-provision-store-darwin-arm64 fidont-provision-store-darwin-x64; do
-    if [[ -f "${SCRIPT_DIR}/bin/${helper}" ]]; then
-      install -m 0755 "${SCRIPT_DIR}/bin/${helper}" "${BUNDLE_DIR}/bin/${helper}"
-    fi
-  done
   PREBUILT_VERIFIED="true"
 fi
 cp "${SCRIPT_DIR}/install-pi5.sh" "${BUNDLE_DIR}/install-pi5.sh"
@@ -218,7 +214,9 @@ sys.path.insert(0, str(pi_runner / "scripts"))
 from release_provenance import bundle_inventory, verify_binary
 from release_provenance import source_digest, dirty_tree, inventory_digest
 prov.update(source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
+from release_provenance import vendor_digest
 prov["artifacts"] = bundle_inventory(out_path.parent)
+prov["vendor_sha256"] = vendor_digest(prov["artifacts"])
 if inventory_digest(prov["artifacts"]) != prov["source_sha256"]:
     raise SystemExit("Packaged sources differ from checkout")
 if prebuilt_verified:
@@ -240,13 +238,6 @@ if [[ -n "$PREBUILT_DIR" ]]; then
   for bf in fidont-provision-store-linux-arm64 fidont-provision-store-linux-amd64; do
     if [[ -f "${PREBUILT_DIR}/${bf}" ]]; then
       install -m 0755 "${BUNDLE_DIR}/bin/${bf}" "${TOOLS_DIR}/bin/${bf}"
-    fi
-  done
-fi
-if [[ -d "${SCRIPT_DIR}/bin" ]]; then
-  for bf in fidont-provision-store fidont-provision-store-darwin-arm64 fidont-provision-store-darwin-x64; do
-    if [[ -f "${SCRIPT_DIR}/bin/${bf}" ]]; then
-      install -m 0755 "${SCRIPT_DIR}/bin/${bf}" "${TOOLS_DIR}/bin/${bf}"
     fi
   done
 fi

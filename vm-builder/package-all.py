@@ -19,8 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pi-runner" / "scripts"))
 from release_provenance import (
-    source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
-    file_record, verify_binary, verify_identity,
+    management_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
+    file_record, verify_binary, verify_identity, vendor_digest, locked_vendor_digest, verify_helper,
 )
 
 UTM_QEMU_RES = Path("/Applications/UTM.app/Contents/Resources/qemu")
@@ -231,20 +231,23 @@ def run_cargo_audit(lockfile: Path, skip_audit: bool) -> dict:
         capture_output=True,
         text=True,
     )
-    payload = {}
-    if res.stdout.strip():
-        try:
-            payload = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            payload = {"raw_stdout": res.stdout.strip()}
-    vulns = payload.get("vulnerabilities", {}).get("list", []) if isinstance(payload, dict) else []
-    if res.returncode != 0 or vulns:
-        ids = [v.get("advisory", {}).get("id", "unknown") for v in vulns]
-        raise RuntimeError(f"cargo audit rejected build with vulnerabilities: {ids or res.stderr.strip()}")
+    if res.returncode:
+        raise RuntimeError(f"cargo audit failed ({res.returncode}): {res.stderr.strip() or res.stdout[:512]}")
+    try:
+        payload = json.loads(res.stdout)
+        db = payload["database"]
+        count = db["advisory-count"]
+        vulns = payload["vulnerabilities"]
+        if (type(count) is not int or count <= 0 or vulns["found"] is not False
+                or type(vulns["count"]) is not int or vulns["count"] != 0 or vulns["list"] != []):
+            raise ValueError("inconsistent database or vulnerability result")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("Invalid or non-clean cargo audit report") from exc
     return {
         "status": "passed",
-        "database_commit": payload.get("database", {}).get("commit", ""),
-        "advisory_count": payload.get("database", {}).get("advisory-count", 0),
+        "database_commit": db.get("last-commit") or db.get("commit"),
+        "advisory_count": count,
+        "report_sha256": hashlib.sha256(res.stdout.encode()).hexdigest(),
         "vulnerabilities": [],
     }
 
@@ -267,9 +270,10 @@ def verify_tarball_provenance(
     expected_lock_sha256: str,
     source_sha256: str,
     source_dirty: bool,
+    vendor_sha256: str,
     allow_missing_provenance: bool = False,
 ) -> dict:
-    expected = dict(fidont_vm_version=expected_version, fidont_vm_commit=expected_commit,
+    expected = dict(vendor_sha256=vendor_sha256, fidont_vm_version=expected_version, fidont_vm_commit=expected_commit,
                     opensk_commit=expected_opensk_rev, rust_toolchain=expected_toolchain,
                     cargo_lock_sha256=expected_lock_sha256, source_sha256=source_sha256, source_dirty=source_dirty)
     root = tar_path.name.removesuffix(".tar.gz")
@@ -298,11 +302,29 @@ def verify_tarball_provenance(
         inventory = data.get("artifacts", {})
         if not members or not isinstance(inventory, dict) or set(members) != set(inventory):
             raise RuntimeError(f"{root}: incomplete archive inventory")
+        required_files = management_files(Path(__file__).resolve().parents[1], expected_opensk_rev,
+                                          root == "fidont-pi-bundle")
+        if missing := required_files.keys() - members.keys():
+            raise RuntimeError(f"Incomplete management files: {sorted(missing)}")
+        for name, content in required_files.items():
+            check_record(name, inventory[name], {"size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
+        for name in ("bin/fidont-vm", "tools/gen_key_materials.sh", "install-pi5.sh"):
+            if name in required_files and not members[name].mode & 0o111:
+                raise RuntimeError(f"Missing executable mode: {name}")
+        if any(n.startswith(("tools/", "metadata/")) and n not in required_files for n in members):
+            raise RuntimeError("Unexpected management file")
         # Read in archive order. Seeking backwards repeatedly in a vendored gzip is expensive.
+        allowed = {"bin/fidont-vm"}
+        if data["bundle_kind"] == "release":
+            allowed.update(f"bin/fidont-provision-store-linux-{arch}" for arch in TARGETS)
+            if root == "fidont-pi-bundle":
+                allowed.add("bin/fidont-pi")
+        if any(k.startswith(("bin/", "pi-runner/bin/")) and k not in allowed for k in members):
+            raise RuntimeError("Unexpected bundled executable")
         contents = {}
         for name, member in members.items():
             with tf.extractfile(member) as stream:
-                if name in ("pi-runner/Cargo.toml", "pi-runner/rust-toolchain.toml", "bin/fidont-pi"):
+                if name.startswith("bin/fidont-provision-store-linux-") or name in ("pi-runner/Cargo.toml", "pi-runner/rust-toolchain.toml", "bin/fidont-pi"):
                     contents[name] = stream.read()
                     digest = hashlib.sha256(contents[name]).hexdigest()
                 else:
@@ -312,6 +334,8 @@ def verify_tarball_provenance(
             required = {"pi-runner/Cargo.toml", "pi-runner/rust-toolchain.toml", "pi-runner/Cargo.lock"}
             if not required <= members.keys():
                 raise RuntimeError("Incomplete Pi source bundle")
+            if vendor_digest(inventory) != vendor_sha256:
+                raise RuntimeError("Archive offline dependencies differ from locked inputs")
             if inventory_digest(inventory) != source_sha256:
                 raise RuntimeError("Archive runner sources differ from checkout")
             cargo = tomllib.loads(contents["pi-runner/Cargo.toml"].decode())
@@ -327,6 +351,7 @@ def verify_tarball_provenance(
             for arch in TARGETS:
                 if f"bin/fidont-provision-store-linux-{arch}" not in members:
                     raise RuntimeError(f"Missing {arch} provisioning executable")
+                verify_helper(contents[f"bin/fidont-provision-store-linux-{arch}"], expected, arch)
         if "bin/fidont-pi" in members:
             ident = extract_binary_build_identity(contents["bin/fidont-pi"])
             verify_identity("bin/fidont-pi", ident, expected, "arm64")
@@ -385,6 +410,9 @@ def verify_builder(dist_dir, expected, names):
             binary = f"fidont-pi-{arch}"
             required.update((binary, f"fidont-provision-store-linux-{arch}"))
             identity = verify_binary(dist_dir / binary, expected, arch)
+            helper = dist_dir / f"fidont-provision-store-linux-{arch}"
+            if prov.get("helpers", {}).get(arch) != verify_helper(helper.read_bytes(), expected, arch):
+                raise RuntimeError(f"Missing {arch} provisioning receipt")
             if prov.get("applications", {}).get(arch) != identity:
                 raise RuntimeError(f"Missing or inconsistent {arch} application identity")
     if missing := required - inventory.keys():
@@ -472,7 +500,7 @@ def write_intoto_provenance(
         "subject": [
             {"name": a["name"], "digest": {"sha256": a["sha256"]}}
             for a in artifacts
-        ],
+        ] + [{"name": manifest["sbom"]["file"], "digest": {"sha256": manifest["sbom"]["sha256"]}}],
         "predicateType": "https://slsa.dev/provenance/v1",
         "predicate": {
             "buildDefinition": {
@@ -482,6 +510,7 @@ def write_intoto_provenance(
                     "artifact_provenance": artifacts,
                     "source": manifest["sources"]["fidont_vm"],
                     "audit_status": manifest["security_audit"]["status"],
+                    "audit": manifest["security_audit"],
                     "release_version": manifest["release_version"],
                     "fidont_vm_commit": manifest["sources"]["fidont_vm"]["commit"],
                     "opensk_commit": manifest["sources"]["opensk"]["rev"],
@@ -550,6 +579,8 @@ def write_release_manifest(
         raise RuntimeError(f"No provenance verifier for {sorted(unknown)}")
     if not verified and sign_key:
         raise RuntimeError("Cannot sign an unverified development manifest")
+    vendor_sha = locked_vendor_digest(pi_runner)
+    expected["vendor_sha256"] = vendor_sha
     dist_prov = {}
     receipts = {}
     if names & (set(VM_SOURCES) | BINARIES) and not allow_missing_provenance:
@@ -589,7 +620,7 @@ def write_release_manifest(
         if f.name in BUNDLES:
             embedded_prov = verify_tarball_provenance(
                 f, release_version, fidont_commit, opensk_rev, rust_toolchain,
-                cargo_lock_sha256, digest, dirty, allow_missing_provenance,
+                cargo_lock_sha256, digest, dirty, vendor_sha, allow_missing_provenance,
             )
             details["bundle_kind"] = embedded_prov.get("bundle_kind")
             if "application" in embedded_prov:
@@ -647,7 +678,7 @@ def write_release_manifest(
                 "commit": fidont_commit,
                 "tag": run_capture(["git", "describe", "--tags", "--exact-match"], repo_root),
                 "branch": run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root),
-                "dirty": dirty, "source_sha256": digest,
+                "dirty": dirty, "source_sha256": digest, "vendor_sha256": vendor_sha,
             },
             "opensk": {
                 "git": opensk_dep.get("git", ""),

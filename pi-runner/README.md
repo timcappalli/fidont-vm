@@ -110,3 +110,48 @@ and make no claim of FIPS 206 validation or constant-time execution.
 The host-only PC/SC reader tool is opt-in. Build it on a host with PC/SC
 development libraries using `cargo build --locked --features pcsc-client --bin fidont-ccid-client`.
 The Pi authenticator and simulated CCID tests do not require these libraries.
+
+### Provisioning, store migration and recovery
+
+The dashboard reports self-attestation for an empty batch, and unknown for
+a batch whose issuer cannot be established. Neither mode publishes a default
+packed root. GetInfo remains available. Generated profiles are bound to the
+stored certificate. For an externally provisioned Pi store, stop the runner
+and use the offline utility with `--store store.bin --root-pem issuer.pem
+--out updated.bin`. This optional operation requires OpenSSL and verifies the
+leaf against the supplied single PEM issuer before binding it to the image.
+Keep the original file until the updated image is tested.
+
+Pi stores use persistent keys 37 (profile) and 38 (FIDONT01 geometry and
+SHA-256 of logical records). This detects accidental damage to active records.
+It does not authenticate the file. Legacy 16, 32 and 64 page images migrate
+on first write or with `fidont-provision-store --store old.bin --migrate-store
+--out updated.bin`. Use a separate output file. Six-page Nordic stores keep
+their original format. Avoid using older writers on migrated images.
+
+HTTP 202 responses for algorithm and attestation updates include a kind and
+revision. Poll `GET /api/revision?kind=algorithms&revision=1` with the returned
+values. Each kind retains 64 outcomes in memory. Queued edits may be merged
+into a successor revision. Terminal states are committed, failed or superseded.
+Restart clears the history.
+
+Touchly2 deployment stops the service and saves a protected recovery directory
+under `/var/backups/fidont-deploy`. It includes secrets. Restrict access to root.
+After an interrupted upgrade, keep the service stopped and run
+`sudo python3 -I scripts/deploy_state.py recover BACKUP_DIRECTORY` from the
+matching runner tree. Verify the restored version and start the service.
+If state has changed since migration, preserve both copies and reconcile
+manually. Automated recovery will refuse to overwrite later changes.
+
+Deployment journal format 3 stages all three executables and verifies the
+candidate store across two offline startups before migration. Recovery refuses
+unrecognized executables. Use the matching recovery script for older journals.
+Invalid stored algorithm lists require restoring a known good store.
+
+The Pi and VM dynamic metadata describe software key and matcher protection.
+Protocol versions follow GetInfo. The optional overall cryptographic strength
+is omitted because the experimental profiles have no established common value.
+
+USB profile switching requires an active gadget and the matching gadget script.
+It verifies the bound USB interfaces before saving settings. Failure triggers
+an attempt to restore the previous runtime profile.

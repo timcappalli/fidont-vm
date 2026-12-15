@@ -10,7 +10,7 @@
 
 use crate::ccid::apdu::{ApduAssembler, AssembledApdu, build_extended_capdu, ctap_iso7816, sw};
 use crate::ccid::ccid_proto::SmartCardCardHandler;
-use crate::control::{CcidSecurityPolicy, ControlState, PresenceOwner, UpDecision, UpMode};
+use crate::control::{CcidSecurityPolicy, ControlState, PresenceOwner, UpDecision};
 use crate::env::PiEnv;
 use crate::scp::ScpSecurityDomain;
 use crate::scp::certs::{ScpProvisionedMaterial, ScpSuite};
@@ -349,23 +349,35 @@ impl CtapSmartCardDispatcher {
             }
             let owner = PresenceOwner::CcidU2f;
             let canonical_ext = build_extended_capdu(0x00, ins_byte, p1, p2, &data, true);
-            let mut guard = self.ctap.lock().unwrap();
-            if guard.u2f_needs_user_presence()
-                && self.control.waiting_for(owner)
-                && (self.control.up_mode() == UpMode::Auto
-                    || matches!(
-                        self.control.take_up_decision(owner),
-                        Some(UpDecision::Approve)
-                    ))
-            {
-                guard.u2f_grant_user_presence();
-                self.control.end_up_wait(owner);
+            // CTAP1 has no CTAP2 polling channel. Return a retryable status while HID owns CTAP.
+            let mut guard = match self.ctap.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return (Vec::new(), sw::CONDITIONS_NOT_SATISFIED);
+                }
+                Err(_) => return (Vec::new(), sw::INTERNAL_ERROR),
+            };
+            let requires_touch = ins_byte == 1 || (ins_byte == 2 && p1 == 3);
+            use sha2::Digest as _;
+            let request = sha2::Sha256::digest(&canonical_ext).into();
+            if requires_touch {
+                match self
+                    .control
+                    .poll_u2f(owner, request, guard.u2f_needs_user_presence())
+                {
+                    Some(UpDecision::Approve) => guard.u2f_grant_user_presence(),
+                    Some(_) => return (Vec::new(), sw::COMMAND_NOT_ALLOWED),
+                    None => {}
+                }
             }
             let res = guard.process_ctap1_apdu(&canonical_ext);
-            if guard.u2f_needs_user_presence() {
-                self.control.begin_up_wait(owner);
-            } else {
-                self.control.end_up_wait(owner);
+            if requires_touch
+                && matches!(&res,Err(code) if u16::from(code.clone())==sw::CONDITIONS_NOT_SATISFIED)
+                && guard.u2f_needs_user_presence()
+            {
+                self.control.begin_request(owner, Some(request));
+            } else if requires_touch {
+                self.control.finish_prompt(owner);
             }
             self.control.publish_authenticator(&mut guard, None);
             return match res {

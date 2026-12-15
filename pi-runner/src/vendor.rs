@@ -159,12 +159,6 @@ fn process_vendor_configure(
             aaguid_programmed: has_existing_aaguid,
         };
 
-        // A legacy sidecar cannot describe a replacement supplied outside the generator.
-        if attestation_id == AttestationId::Batch
-            && (params.attestation_material.is_some() || params.cert_append.is_some())
-        {
-            image.insert(crate::attestation::PACKED_PROFILE, &[])?;
-        }
         if let Some(data) = params.attestation_material {
             if has_existing_attestation {
                 image.set_attestation(attestation_id, None)?;
@@ -186,12 +180,21 @@ fn process_vendor_configure(
             response.cert_programmed = true;
         }
 
+        if attestation_id == AttestationId::Batch {
+            let current = image.get_attestation(attestation_id)?;
+            if current.as_ref().map(|v| &v.certificate)
+                != existing_attestation.as_ref().map(|v| &v.certificate)
+            {
+                image.remove(crate::attestation::PACKED_PROFILE)?;
+            }
+        }
         if let Some(aaguid_bytes) = params.aaguid {
             image.set_aaguid(&aaguid_bytes)?;
             response.aaguid_programmed = true;
         }
 
         if let Some(algs) = params.disabled_credential_algorithms {
+            crate::env::validate_credentials(&algs)?;
             image.set_disabled_credential_algorithms(&algs)?;
         }
         if let Some(algs) = params.disabled_preview_sign_algorithms {

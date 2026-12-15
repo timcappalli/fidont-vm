@@ -550,6 +550,23 @@ case "$CMD" in
     require_root "$@"
     bind_udc_now
     ;;
+  verify-profile)
+    expected="${2:-}"
+    [[ "$expected" =~ ^(hid|ccid|composite)$ && "$(get_active_profile)" == "$expected" ]] || exit 1
+    [[ -s "$STATE_FILE" && "$(cat "$STATE_FILE")" != stopped ]] || exit 1
+    [[ -s "$GADGET_DIR/UDC" && -n "$(cat "$GADGET_DIR/UDC")" ]] || exit 1
+    config="$GADGET_DIR/configs/c.1"
+    if profile_has_hid "$expected"; then
+      [[ -L "$config/hid.usb0" && -c /dev/hidg0 ]] || exit 1
+    else
+      [[ ! -L "$config/hid.usb0" ]] || exit 1
+    fi
+    if profile_has_ccid "$expected"; then
+      [[ -L "$config/ffs.ccid0" && -e "$FFS_DIR/ep1" && -e "$FFS_DIR/ep2" && -e "$FFS_DIR/ep3" ]] || exit 1
+    else
+      [[ ! -L "$config/ffs.ccid0" ]] || exit 1
+    fi
+    ;;
   set-profile)
     require_root "$@"
     set_profile "${2:-}"

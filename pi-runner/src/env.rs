@@ -31,6 +31,73 @@ const PAGE_SIZE: usize = 0x1000;
 const NUM_PAGES: usize = 64; // 256 KiB persistent flash image (plenty for PQ certs + 150 RKs)
 const STORE_BYTES: usize = PAGE_SIZE * NUM_PAGES;
 
+// Reserved in the pinned Pi layout. Hash logical records, independent of
+// compaction order. This detects damage, not intentional modification.
+const IMAGE_RECORD: usize = 38;
+fn image_record(store: &Store<BufferStorage>) -> std::io::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let mut header = b"FIDONT01".to_vec();
+    header.extend_from_slice(&(store.storage().num_pages() as u32).to_le_bytes());
+    let mut keys = Vec::new();
+    for handle in store.iter().map_err(image_error)? {
+        let key = handle.map_err(image_error)?.get_key();
+        if key != IMAGE_RECORD {
+            keys.push(key);
+        }
+    }
+    keys.sort_unstable();
+    let mut digest = Sha256::new();
+    digest.update(&header);
+    for key in keys {
+        let bytes = store
+            .find(key)
+            .map_err(image_error)?
+            .ok_or_else(|| image_error("missing record"))?;
+        digest.update((key as u32).to_le_bytes());
+        digest.update((bytes.len() as u32).to_le_bytes());
+        digest.update(bytes);
+    }
+    header.extend_from_slice(&digest.finalize());
+    Ok(header)
+}
+fn image_error(e: impl std::fmt::Debug) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("Pi image validation failed: {e:?}"),
+    )
+}
+pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
+    if let Some(bytes) = store
+        .find(keys::DISABLED_CREDENTIAL_ALGORITHMS)
+        .map_err(image_error)?
+    {
+        if bytes.len() % 8 != 0 {
+            return Err(image_error(
+                "malformed disabled credential list; restore a valid store backup",
+            ));
+        }
+        let disabled: Vec<_> = bytes
+            .chunks_exact(8)
+            .map(|v| i64::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        validate_credentials(&disabled).map_err(|_|image_error("no enabled credential algorithm; restore a store with at least one enabled algorithm"))?;
+    }
+    match store.find(IMAGE_RECORD).map_err(image_error)? {
+        Some(record) if record == image_record(store)? => Ok(()),
+        None if matches!(store.storage().num_pages(), 16 | 32 | 64) => Ok(()),
+        _ => Err(image_error(
+            "unsupported version, geometry or checksum mismatch",
+        )),
+    }
+}
+pub fn seal_image(store: &mut Store<BufferStorage>) -> std::io::Result<()> {
+    let record = image_record(store)?;
+    if store.find(IMAGE_RECORD).map_err(image_error)?.as_ref() != Some(&record) {
+        store.insert(IMAGE_RECORD, &record).map_err(image_error)?;
+    }
+    Ok(())
+}
+
 pub struct SystemRng;
 
 impl RngCore for SystemRng {
@@ -297,9 +364,10 @@ impl PiEnv {
             )
         })?;
 
+        validate_image(&store)?;
         let customization = DEFAULT_CUSTOMIZATION; // max_msg_size = 16,384 B (matches MDS3 statement & fits ML-DSA-87 + CTAP2_ERR_REQUEST_TOO_LARGE tests)
 
-        let env = Self {
+        let mut env = Self {
             rng: SystemRng,
             user_presence: PiUserPresence::new(control.clone(), hid.clone()),
             store,
@@ -310,7 +378,13 @@ impl PiEnv {
             control,
             soft_reset: false,
         };
-        env.flush_store()?;
+        if let Some(path) = env.store_path.as_ref() {
+            // Existing legacy images are migrated on the next successful write.
+            if !path.try_exists()? {
+                seal_image(&mut env.store)?;
+                env.flush_image(&env.store)?;
+            }
+        }
         Ok(env)
     }
 
@@ -322,6 +396,10 @@ impl PiEnv {
     ) -> CtapResult<T> {
         let mut staged = StagedStore(self.store.clone());
         let value = edit(&mut staged)?;
+        if self.store_path.is_some() {
+            seal_image(&mut staged.0)
+                .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        }
         self.flush_image(&staged.0)
             .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
         self.store = staged.0;
@@ -367,6 +445,9 @@ impl PiEnv {
         credential: Option<&[i64]>,
         preview_sign: Option<&[i64]>,
     ) -> CtapResult<()> {
+        if let Some(algs) = credential {
+            validate_credentials(algs)?;
+        }
         let mut updates = Vec::with_capacity(2);
         for (key, list) in [
             (keys::DISABLED_CREDENTIAL_ALGORITHMS, credential),
@@ -385,76 +466,32 @@ impl PiEnv {
         }
         let mut candidate = self.store.clone();
         candidate.transaction(&updates)?;
+        if self.store_path.is_some() {
+            seal_image(&mut candidate)
+                .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        }
         self.flush_image(&candidate)
             .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
         self.store = candidate;
         Ok(())
     }
 
-    fn flush_store(&self) -> std::io::Result<()> {
-        self.flush_image(&self.store)
-    }
-
     fn flush_image(&self, image: &Store<BufferStorage>) -> std::io::Result<()> {
         let Some(path) = &self.store_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                }
-            }
-        }
-        let tmp_path = path.with_extension("bin.tmp");
-        {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-            }
+        crate::publish_private(path, false, |file| {
             let storage = image.storage();
             let total_pages = storage.num_pages();
             for page in 0..total_pages {
                 let slice = storage
                     .read_slice(StorageIndex { page, byte: 0 }, PAGE_SIZE)
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("storage read_slice page {page} failed: {e:?}"),
-                        )
-                    })?;
-                file.write_all(&slice)?;
+                    .map_err(|e| format!("storage read_slice page {page} failed: {e:?}"))?;
+                file.write_all(&slice).map_err(|e| e.to_string())?;
             }
-            file.sync_all()?;
-        }
-        // The temporary file already has mode 0600. Rename is the commit point.
-        // A later error cannot be treated as a rollback of the installed image.
-        fs::rename(&tmp_path, path)?;
-        #[cfg(unix)]
-        {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            if let Err(err) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-                self.control.push_log(format!(
-                    "[store] Image installed but directory sync failed: {err}"
-                ));
-            }
-        }
-        Ok(())
+            Ok(())
+        })
+        .map_err(std::io::Error::other)
     }
 
     pub fn snapshot(&self) -> AuthenticatorSnapshot {
@@ -790,12 +827,18 @@ mod tests {
         assert_eq!(control.mds3_metadata_json().unwrap(), before_meta);
 
         // After provisioning succeeds, promoting applied config updates metadata.
+        let generated =
+            crate::attestation::generate_packed_attestation(requested, &[0; 16]).unwrap();
+        ctap.env().install_packed(&generated).unwrap();
         control.publish_authenticator(&mut ctap, Some(requested));
-        control.clear_pending_packed_attestation(requested);
+        let (id, _) = control.take_attestation().unwrap();
+        control.finish_attestation(id, true);
         assert_eq!(control.packed_attestation(), requested);
         assert_eq!(control.pending_packed_attestation(), None);
         let after = control.mds3_metadata_json().unwrap();
-        assert!(before_meta.contains(initial.cert_sig.label()));
+        assert!(before_meta.contains("Self-attestation"));
+        assert!(!before_meta.contains("basic_full"));
+        assert!(!before_meta.contains(initial.cert_sig.label()));
         assert!(after.contains(requested.cert_sig.label()));
         assert!(after.contains(requested.batch_key.label()));
     }
@@ -817,7 +860,7 @@ mod tests {
         assert_eq!(control.algorithms_json(), before_algs_json);
 
         // Commit the pending algorithm change atomically with snapshot + GetInfo.
-        let (_, cred, ps) = control.take_algorithms((vec![], vec![])).unwrap();
+        let (id, cred, ps) = control.take_algorithms((vec![], vec![])).unwrap();
         let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
         let mut ctap = opensk::Ctap::new(PiEnv::new(None, hid, control.clone()).unwrap());
         ctap.env()
@@ -825,6 +868,11 @@ mod tests {
             .unwrap();
         control.publish_authenticator(&mut ctap, None);
 
+        assert_eq!(
+            control.revision("algorithms", Some(id)).unwrap().1,
+            "applying"
+        );
+        control.finish_algorithms(id, true);
         assert!(!control.has_pending_algorithms());
         assert_eq!(control.disabled_cred_algs(), vec![-7]);
         assert_ne!(control.algorithms_json(), before_algs_json);
@@ -857,18 +905,24 @@ mod tests {
             .collect();
         assert!(initial_algs.contains(&-7));
 
-        // Place a directory at store.bin.tmp so flush_store() fails with EISDIR
-        let tmp_blocker = store_path.with_extension("bin.tmp");
-        fs::create_dir_all(&tmp_blocker).unwrap();
+        // Block the final atomic rename independently of the temporary name.
+        let saved = store_path.with_extension("saved");
+        fs::rename(&store_path, &saved).unwrap();
+        fs::create_dir(&store_path).unwrap();
         let write_res = ctap
             .env()
             .persist()
             .set_disabled_credential_algorithms(&[-7]);
-        let _ = fs::remove_dir_all(&tmp_blocker);
+        fs::remove_dir(&store_path).unwrap();
+        fs::rename(saved, &store_path).unwrap();
 
         assert!(write_res.is_err(), "write to read-only dir must fail");
         assert!(
-            ctap.env().persist().disabled_credential_algorithms().unwrap().is_empty(),
+            ctap.env()
+                .persist()
+                .disabled_credential_algorithms()
+                .unwrap()
+                .is_empty(),
             "in-memory store must roll back on failed flush"
         );
         let after_algs: Vec<i64> = ctap
@@ -908,4 +962,14 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+pub(crate) fn validate_credentials(disabled: &[i64]) -> CtapResult<()> {
+    if opensk::ctap::SUPPORTED_CRED_PARAMS
+        .iter()
+        .all(|p| disabled.contains(&(p.alg as i64)))
+    {
+        return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+    }
+    Ok(())
 }

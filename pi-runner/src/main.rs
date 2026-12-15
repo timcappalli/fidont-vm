@@ -253,6 +253,7 @@ fn persist_pending_algorithms(
         Ok(()) => control.publish_authenticator(ctap, None),
         Err(err) => control.push_log(format!("[algorithms] {err}")),
     }
+    control.finish_algorithms(revision, res.is_ok());
     control.push_log(format!("[algorithms] revision {revision}: {res:?}"));
     res
 }
@@ -265,7 +266,7 @@ fn apply_pending_packed_attestation(
     control: &ControlState,
     store_path: &std::path::Path,
 ) -> Result<(), String> {
-    let Some(cfg) = control.pending_packed_attestation() else {
+    let Some((revision, cfg)) = control.take_attestation() else {
         return Ok(());
     };
 
@@ -288,8 +289,7 @@ fn apply_pending_packed_attestation(
         Ok(generated)
     })();
 
-    control.clear_pending_packed_attestation(cfg);
-    match result {
+    let outcome = match result {
         Ok(generated) => {
             control.publish_authenticator(ctap, Some(cfg));
             control.push_log(format!(
@@ -305,7 +305,9 @@ fn apply_pending_packed_attestation(
             control.push_log(format!("[attestation] {err}"));
             Err(err)
         }
-    }
+    };
+    control.finish_attestation(revision, outcome.is_ok());
+    outcome
 }
 
 fn main() {
@@ -332,11 +334,11 @@ fn main() {
             .join("scp_keys.bin")
     });
     let scp_seeds = ScpKeySeeds::load_or_create(Some(&scp_keys_path)).unwrap_or_else(|e| {
-        control.push_log(format!(
-            "[scp] Warning: could not persist {}: {e}; using ephemeral SCP keys",
+        eprintln!(
+            "Cannot initialize persistent SCP identity at {}: {e}",
             scp_keys_path.display()
-        ));
-        ScpKeySeeds::random()
+        );
+        std::process::exit(1)
     });
     let scp_material = Arc::new(ScpProvisionedMaterial::from_seeds(&scp_seeds));
     control.set_scp_trust_anchors_json(scp_material.trust_anchors_json());
@@ -419,8 +421,11 @@ fn main() {
 
     // Spawn USB FunctionFS CCID smart-card worker (SCP11b + EXP-GP-KEM + FIDO2 AID A0000006472F0001)
     let _ccid_handle = args.ccid_ffs_dir.clone().map(|ffs_dir| {
-        let dispatcher =
-            CtapSmartCardDispatcher::new(ctap_shared.clone(), control.clone(), scp_material.clone());
+        let dispatcher = CtapSmartCardDispatcher::new(
+            ctap_shared.clone(),
+            control.clone(),
+            scp_material.clone(),
+        );
         spawn_ccid_ffs_worker(
             ffs_dir,
             args.gadget_script.clone(),
@@ -429,6 +434,7 @@ fn main() {
         )
     });
 
+    let mut legacy = LegacyFrame::default();
     let mut had_connected = hid.is_connected();
     control.push_log(format!(
         "[fidont-pi] Ready (hid={}, ccid={}, store={}, up_mode={}, ccid_policy={})",
@@ -508,10 +514,12 @@ fn main() {
             && (!ctap.u2f_needs_user_presence()
                 || (matches!(owner, PresenceOwner::HidU2f(_)) && !hid.is_connected()))
         {
-            control.end_up_wait(owner);
+            control.finish_prompt(owner);
         }
 
         if !hid.is_connected() {
+            control.disconnect_legacy_hid();
+            legacy = LegacyFrame::default();
             control.hid_connected.store(false, Ordering::Relaxed);
             match hid.reconnect() {
                 Ok(()) => {
@@ -565,25 +573,33 @@ fn main() {
                 {
                     let mut ctap = ctap_shared.lock().unwrap();
                     let owner = PresenceOwner::HidU2f(packet[..4].try_into().unwrap());
-                    if packet[4] == 0x83
-                        && control.waiting_for(owner)
-                        && ctap.u2f_needs_user_presence()
-                        && (control.up_mode() == UpMode::Auto
-                            || matches!(control.take_up_decision(owner), Some(UpDecision::Approve)))
-                    {
-                        ctap.u2f_grant_user_presence();
+                    if matches!(packet[4], 0x91 | 0x86) {
                         control.end_up_wait(owner);
                     }
-                    let out_packets: Vec<[u8; 64]> = hid.with_processing(
-                        &packet,
-                        &control.waiting_for_up,
-                        || ctap.process_hid_packet(&packet, Transport::MainHid).collect(),
-                    );
+                    let request = legacy.complete(&packet).then(|| legacy.digest());
+                    let decision = request
+                        .and_then(|r| control.poll_u2f(owner, r, ctap.u2f_needs_user_presence()));
+                    if decision == Some(UpDecision::Approve) {
+                        ctap.u2f_grant_user_presence();
+                    }
+                    let mut out_packets: Vec<[u8; 64]> =
+                        hid.with_processing(&packet, &control.waiting_for_up, || {
+                            ctap.process_hid_packet(&packet, Transport::MainHid)
+                                .collect()
+                        });
                     if out_packets.first().is_some_and(|p| p[4] == 0x83) {
-                        if ctap.u2f_needs_user_presence() {
-                            control.begin_up_wait(owner);
-                        } else {
-                            control.end_up_wait(owner);
+                        if matches!(decision, Some(UpDecision::Decline | UpDecision::Cancel)) {
+                            out_packets.truncate(1);
+                            out_packets[0][5..].fill(0);
+                            out_packets[0][6..9].copy_from_slice(&[2, 0x69, 0x86]);
+                        } else if ctap.u2f_needs_user_presence()
+                            && out_packets[0][5..9] == [0, 2, 0x69, 0x85]
+                        {
+                            if request.is_some() {
+                                control.begin_request(owner, request);
+                            }
+                        } else if request.is_some() {
+                            control.finish_prompt(owner);
                         }
                     }
                     // A transport write failure cannot undo an already executed command.
@@ -684,9 +700,10 @@ mod algorithm_tests {
 
         for block_flush in [false, true] {
             // Reject an oversized second entry, then fail a valid pair at file write.
-            let blocker = path.with_extension("bin.tmp");
+            let blocker = path.with_extension("saved");
             let next_ps = if block_flush {
-                fs::create_dir(&blocker).unwrap();
+                fs::rename(&path, &blocker).unwrap();
+                fs::create_dir(&path).unwrap();
                 vec![]
             } else {
                 vec![ps; 1024]
@@ -697,8 +714,10 @@ mod algorithm_tests {
             control.set_disabled_algorithms("ps", next_ps).unwrap();
             assert!(persist_pending_algorithms(&mut ctap, &control).is_err());
             if block_flush {
-                fs::remove_dir(blocker).unwrap();
+                fs::remove_dir(&path).unwrap();
+                fs::rename(blocker, &path).unwrap();
             }
+            assert_eq!(control.revision("algorithms", None).unwrap().1, "failed");
             assert!(!control.has_pending_algorithms());
             assert_eq!(control.algorithms_json(), dashboard);
             assert_eq!(control.mds3_metadata_json().unwrap(), metadata);
@@ -885,7 +904,8 @@ mod persistence_regressions {
             .unwrap()
             .unwrap()
             .certificate;
-        fs::create_dir(dir.join("packed_attestation.json.tmp")).unwrap();
+        fs::remove_file(dir.join("packed_attestation.json")).unwrap();
+        fs::create_dir(dir.join("packed_attestation.json")).unwrap();
         ctrl.request_packed_attestation(new);
         apply_pending_packed_attestation(&mut ct, &ctrl, &p).unwrap();
         let now = ct
@@ -895,6 +915,12 @@ mod persistence_regressions {
             .unwrap()
             .unwrap()
             .certificate;
+        let meta = ctrl.mds3_metadata_json().unwrap();
+        assert_eq!(ct.process_apdu_cbor(&[0x40, 0xa1, 0x03, 0x40])[0], 0);
+        ctrl.publish_authenticator(&mut ct, None);
+        assert_eq!(ctrl.packed_attestation(), new);
+        assert_eq!(ctrl.committed_state().profile.name(), "generated");
+        assert!(meta.contains("basic_full"));
         let (mut restarted, c) = open(&p);
         let after = restarted
             .env()
@@ -916,12 +942,28 @@ mod persistence_regressions {
         drop(ct);
         let (mut ct, _) = open(&p);
         let bytes = fs::read(&p).unwrap();
-        fs::create_dir(p.with_extension("bin.tmp")).unwrap();
+        fs::rename(&p, p.with_extension("saved")).unwrap();
+        fs::create_dir(&p).unwrap();
         assert!(ct.env().persist().reset().is_err());
-        assert_eq!(fs::read(&p).unwrap(), bytes);
+        assert_eq!(fs::read(p.with_extension("saved")).unwrap(), bytes);
         assert_eq!(ct.env().read_persisted_algorithms().0, vec![-7]);
-        fs::remove_dir(p.with_extension("bin.tmp")).unwrap();
+        fs::remove_dir(&p).unwrap();
+        fs::rename(p.with_extension("saved"), &p).unwrap();
         ct.env().persist().reset().unwrap();
+        for pages in [63, 32] {
+            let truncated = &bytes[..pages * 4096];
+            fs::write(&p, truncated).unwrap();
+            let ctrl = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+            assert!(
+                PiEnv::new(
+                    Some(p.clone()),
+                    SharedHid::new(MemoryHidTransport::default()),
+                    ctrl
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&p).unwrap(), truncated);
+        }
         fs::write(&p, &bytes[..4096]).unwrap();
         let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
         assert!(
@@ -952,4 +994,68 @@ mod persistence_regressions {
         assert_eq!(ct.env().read_persisted_algorithms().0, vec![-7]);
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+// Defer user presence until the last CTAPHID_MSG fragment. OpenSK still
+// owns packet assembly, sequencing errors and the actual APDU response.
+#[derive(Default)]
+struct LegacyFrame(Option<([u8; 4], usize, u8)>, sha2::Sha256);
+impl LegacyFrame {
+    fn digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        self.1.clone().finalize().into()
+    }
+    fn complete(&mut self, p: &[u8; 64]) -> bool {
+        use sha2::Digest;
+        let cid = p[..4].try_into().unwrap();
+        if p[4] & 0x80 != 0 {
+            self.0 = None;
+            if p[4] != 0x83 {
+                return false;
+            }
+            if p[7] != 0 || !(p[8] == 1 || (p[8] == 2 && p[9] == 3)) {
+                return false;
+            }
+            let len = u16::from_be_bytes([p[5], p[6]]) as usize;
+            self.1 = sha2::Sha256::new();
+            self.1.update(&p[7..7 + len.min(57)]);
+            if len <= 57 {
+                return true;
+            }
+            self.0 = Some((cid, len - 57, 0));
+        } else if let Some((channel, left, seq)) = self.0 {
+            if channel != cid {
+                return false;
+            }
+            self.0 = None;
+            if p[4] != seq {
+                return false;
+            }
+            self.1.update(&p[5..5 + left.min(59)]);
+            if left <= 59 {
+                return true;
+            }
+            self.0 = Some((cid, left - 59, seq + 1));
+        }
+        false
+    }
+}
+#[test]
+fn legacy_presence_only_on_complete_message() {
+    let mut f = LegacyFrame::default();
+    let mut p = [0; 64];
+    p[4] = 0x83;
+    p[6] = 120;
+    p[8] = 1;
+    assert!(!f.complete(&p));
+    p[4] = 0;
+    assert!(!f.complete(&p));
+    p[4] = 1;
+    assert!(f.complete(&p));
+    p[4] = 0x83;
+    assert!(!f.complete(&p));
+    p[4] = 0x91;
+    assert!(!f.complete(&p));
+    p[4] = 0;
+    assert!(!f.complete(&p));
 }

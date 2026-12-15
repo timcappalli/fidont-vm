@@ -38,39 +38,14 @@ impl OfflineStore {
         let storage = BufferStorage::new(data.into_boxed_slice(), opts);
         let store = Store::new(storage)
             .map_err(|(err, _)| format!("wasefire-store initialization failed: {err:?}"))?;
+        if store.storage().num_pages() >= 16 {
+            fidont_pi::env::validate_image(&store).map_err(|e| e.to_string())?;
+        }
         Ok(Self { store })
     }
 
-    fn save(&self, out_path: &Path) -> Result<(), String> {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
-        let tmp_path = out_path.with_extension("bin.tmp");
-        {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("Failed to chmod {}: {e}", tmp_path.display()))?;
-            }
+    fn save(&self, out_path: &Path, migrate: bool) -> Result<(), String> {
+        fidont_pi::publish_private(out_path, migrate, |file| {
             let storage = self.store.storage();
             let total_pages = storage.num_pages();
             for page in 0..total_pages {
@@ -80,17 +55,8 @@ impl OfflineStore {
                 file.write_all(&slice)
                     .map_err(|e| format!("write page {page} failed: {e}"))?;
             }
-            file.sync_all().map_err(|e| format!("sync_all failed: {e}"))?;
-        }
-        fs::rename(&tmp_path, out_path)
-            .map_err(|e| format!("rename to {} failed: {e}", out_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(out_path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("Failed to chmod {}: {e}", out_path.display()))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -162,7 +128,103 @@ fn describe_batch(cert_bytes: &[u8]) -> String {
     format!("X509/Raw({}B)", cert_bytes.len())
 }
 
+// Optional offline import. Only bind a single explicitly supplied issuer after
+// OpenSSL verifies the active leaf against that issuer without system roots.
+fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::process::{Command, Stdio};
+    let batch = store
+        .get_attestation(AttestationId::Batch)
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("missing batch")?;
+    let cert = &batch.certificate;
+    let leaf = if let Some(entries) = cbor_read(cert).ok().and_then(|v| v.extract_map()) {
+        entries
+            .into_iter()
+            .find_map(|(k, v)| {
+                (k.extract_text_string().as_deref() == Some("cX5c"))
+                    .then(|| v.extract_byte_string())
+                    .flatten()
+            })
+            .ok_or("missing cX5c")?
+    } else {
+        cert.clone()
+    };
+    let pem = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if pem.matches("-----BEGIN").count() != 1 || !pem.contains("-----BEGIN CERTIFICATE-----") {
+        return Err("expected one PEM root".into());
+    }
+    let root = Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(path)
+        .args(["-outform", "DER"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !root.status.success() {
+        return Err("invalid root".into());
+    }
+    let mut child = Command::new("openssl")
+        .args(["verify", "-trusted"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut input = child.stdin.take().unwrap();
+    let encoded = fidont_pi::metadata::base64_encode(&leaf);
+    let lines = encoded
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    let result = writeln!(
+        input,
+        "-----BEGIN CERTIFICATE-----
+{lines}
+-----END CERTIFICATE-----"
+    );
+    drop(input);
+    if !child.wait().map_err(|e| e.to_string())?.success() || result.is_err() {
+        return Err("issuer verification failed".into());
+    }
+    let mut value = Sha256::digest(cert).to_vec();
+    value.extend_from_slice(b"der:");
+    value.extend_from_slice(&root.stdout);
+    store
+        .insert(fidont_pi::attestation::PACKED_PROFILE, &value)
+        .map_err(|e| format!("{e:?}"))
+}
+
+const IDENTITY: &str = concat!(
+    "FIDONT_PROVISION_IDENTITY={\"fidont_vm_commit\":\"",
+    env!("FIDONT_BUILD_COMMIT"),
+    "\",\"source_sha256\":\"",
+    env!("FIDONT_SOURCE_SHA256"),
+    "\",\"vendor_sha256\":\"",
+    env!("FIDONT_VENDOR_SHA256"),
+    "\",\"rust_toolchain\":\"",
+    env!("FIDONT_BUILD_RUST_TOOLCHAIN"),
+    "\",\"target\":\"",
+    env!("FIDONT_BUILD_TARGET"),
+    "\"}\0"
+);
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        println!(
+            "{}",
+            IDENTITY
+                .trim_start_matches("FIDONT_PROVISION_IDENTITY=")
+                .trim_end_matches('\0')
+        );
+        return;
+    }
+    let mut migrate = false;
+    let mut prepare = false;
+    let mut issuer: Option<PathBuf> = None;
     let mut store_in: Option<PathBuf> = None;
     let mut store_out: Option<PathBuf> = None;
     let mut ckey_cbor_path: Option<PathBuf> = None;
@@ -171,13 +233,19 @@ fn main() {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--migrate-store" => migrate = true,
+            "--prepare-deployment" => {
+                prepare = true;
+                migrate = true;
+            }
+            "--root-pem" => issuer = Some(PathBuf::from(it.next().expect("missing root file"))),
             "--store" => store_in = it.next().map(PathBuf::from),
             "--out" => store_out = it.next().map(PathBuf::from),
             "--classical-key-cbor" => ckey_cbor_path = it.next().map(PathBuf::from),
             "--classical-cert-der" => cx5c_der_path = it.next().map(PathBuf::from),
             _ => {
                 eprintln!(
-                    "Usage: fidont-provision-store --store <store.bin> [--out <out.bin>] [--classical-key-cbor <ckey.cbor> --classical-cert-der <cert.der>]"
+                    "Usage: fidont-provision-store --store <store.bin> [--out <out.bin>] [--root-pem <root.pem>] [--migrate-store | --prepare-deployment] [--classical-key-cbor <ckey.cbor> --classical-cert-der <cert.der>]"
                 );
                 std::process::exit(2);
             }
@@ -216,6 +284,12 @@ fn main() {
         ent.as_ref().map(|e| e.certificate.len()).unwrap_or(0),
     );
 
+    assert_eq!(
+        ckey_cbor_path.is_some(),
+        cx5c_der_path.is_some(),
+        "supply both classical inputs"
+    );
+    let editing = issuer.is_some() || ckey_cbor_path.is_some();
     if let (Some(ckey_p), Some(cx5c_p)) = (ckey_cbor_path, cx5c_der_path) {
         let ckey_bytes = fs::read(&ckey_p).expect("Failed to read --classical-key-cbor");
         let cx5c_bytes = fs::read(&cx5c_p).expect("Failed to read --classical-cert-der");
@@ -258,9 +332,9 @@ fn main() {
 
         // Never let an existing Pi sidecar describe a replacement key/certificate.
         // Nordic images have a separate layout and must not receive Pi profile keys.
-        if pages >= 16 {
+        if pages >= 16 && current_batch.certificate != updated_att.certificate {
             store
-                .insert(fidont_pi::attestation::PACKED_PROFILE, &[])
+                .remove(fidont_pi::attestation::PACKED_PROFILE)
                 .expect("Failed to invalidate old Pi attestation profile");
         }
         let verify_batch = store
@@ -271,12 +345,53 @@ fn main() {
             "[after]  batch={}",
             describe_batch(&verify_batch.certificate)
         );
-
+    }
+    if let Some(root) = issuer {
+        assert!(pages >= 16, "Pi profile requires a Pi store");
+        bind_root(&mut store, &root).expect("could not bind external root");
+    }
+    if migrate {
+        assert!(
+            pages >= 16 && store_out.is_some(),
+            "migration requires a Pi store and --out"
+        );
+    }
+    if editing || migrate {
+        if pages >= 16 {
+            fidont_pi::env::seal_image(&mut store.store).expect("failed to seal store");
+        }
         let dest = store_out.unwrap_or(store_path);
-        store.save(&dest).unwrap_or_else(|e| {
+        store.save(&dest, migrate).unwrap_or_else(|e| {
             eprintln!("Save failed: {e}");
             std::process::exit(1);
         });
+        if prepare {
+            use fidont_pi::{
+                control::{ControlState, UpMode},
+                env::PiEnv,
+                hid::{MemoryHidTransport, SharedHid},
+            };
+            // Only the newly created candidate may acquire first-boot records.
+            let boot = || {
+                let control = std::sync::Arc::new(ControlState::new(
+                    UpMode::Interactive,
+                    0,
+                    false,
+                    PathBuf::new(),
+                ));
+                let env = PiEnv::new(
+                    Some(dest.clone()),
+                    SharedHid::new(MemoryHidTransport::default()),
+                    control,
+                )
+                .expect("cannot open migration candidate");
+                let mut ctap = opensk::Ctap::new(env);
+                ctap.get_info().expect("candidate GetInfo failed");
+                fs::read(&dest).expect("read initialized candidate")
+            };
+            let initialized = boot();
+            assert!(initialized == boot(), "candidate changed on second startup");
+        }
         println!("[saved]  {}", dest.display());
     }
 }

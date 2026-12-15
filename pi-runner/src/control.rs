@@ -2,7 +2,7 @@
 //! and VirtualHere (:7575) + USB/IP (:3240) + Gadget transport controls.
 
 use crate::attestation::{BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
-use crate::metadata::{cred_alg_meta, generate_mds3_metadata_json};
+use crate::metadata::{cred_alg_meta, metadata_for_profile};
 use crate::touchly::TouchlyManager;
 use opensk::ctap::response::AuthenticatorGetInfoResponse;
 use std::collections::VecDeque;
@@ -96,6 +96,8 @@ struct PresenceState {
     ccid: Option<u64>,
     waiting: Option<PresenceOwner>,
     decision: Option<UpDecision>,
+    request: Option<[u8; 32]>,
+    denied: VecDeque<(PresenceOwner, [u8; 32], Instant)>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,7 +170,7 @@ pub struct CommittedAuthenticatorState {
     pub snapshot: AuthenticatorSnapshot,
     pub get_info: Option<AuthenticatorGetInfoResponse>,
     pub packed_attestation: PackedAttestationConfig,
-    pub profile_available: bool,
+    pub profile: crate::attestation::BatchProfile,
     pub disabled_cred_algs: Vec<i64>,
     pub disabled_ps_algs: Vec<i64>,
 }
@@ -179,7 +181,7 @@ impl Default for CommittedAuthenticatorState {
             snapshot: AuthenticatorSnapshot::default(),
             get_info: None,
             packed_attestation: PackedAttestationConfig::default(),
-            profile_available: true,
+            profile: Default::default(),
             disabled_cred_algs: Vec::new(),
             disabled_ps_algs: Vec::new(),
         }
@@ -187,7 +189,7 @@ impl Default for CommittedAuthenticatorState {
 }
 
 /// Coalesce changes per field, never cache an untouched list from an earlier revision.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct AlgorithmPatch {
     replace: Option<Vec<i64>>,
     toggles: std::collections::BTreeMap<i64, bool>,
@@ -208,10 +210,60 @@ impl AlgorithmPatch {
     }
 }
 
+/// One applying revision and one coalesced successor per setting.
+/// Retain terminal outcomes so a polling client can distinguish failure from success.
+#[derive(Default)]
+struct Revisions {
+    latest: u64,
+    outcomes: std::collections::BTreeMap<u64, &'static str>,
+}
+impl Revisions {
+    fn enqueue(&mut self) -> u64 {
+        if self.outcomes.get(&self.latest) == Some(&"queued") {
+            self.outcomes.insert(self.latest, "superseded");
+        }
+        self.append()
+    }
+    fn append(&mut self) -> u64 {
+        // Randomize the initial counter so polling across restarts cannot
+        // silently follow a recycled small ID. Keep it exact in JavaScript.
+        if self.latest == 0 {
+            self.latest = rand::random::<u64>() & ((1 << 52) - 1);
+        }
+        self.latest += 1;
+        self.outcomes.insert(self.latest, "queued");
+        if self.outcomes.len() > 64 {
+            if let Some((&old, _)) = self
+                .outcomes
+                .iter()
+                .find(|(_, v)| !matches!(**v, "applying" | "queued"))
+            {
+                self.outcomes.remove(&old);
+            }
+        }
+        self.latest
+    }
+    fn applying(&mut self) -> u64 {
+        self.outcomes.insert(self.latest, "applying");
+        self.latest
+    }
+    fn finish(&mut self, id: u64, ok: bool) {
+        self.outcomes
+            .insert(id, if ok { "committed" } else { "failed" });
+    }
+}
 #[derive(Default)]
 struct AlgorithmQueue {
-    revision: u64,
+    revisions: Revisions,
     pending: Option<[AlgorithmPatch; 2]>,
+    fields: std::collections::BTreeMap<(usize, Option<i64>), u64>,
+    applying: Vec<u64>,
+}
+#[derive(Default)]
+struct AttestationQueue {
+    revisions: Revisions,
+    pending: Option<PackedAttestationConfig>,
+    applying: Option<PackedAttestationConfig>,
 }
 
 pub struct ControlState {
@@ -232,7 +284,7 @@ pub struct ControlState {
     pub factory_reset: Mutex<&'static str>,
     committed: Mutex<CommittedAuthenticatorState>,
     pending_algorithms: Mutex<AlgorithmQueue>,
-    pending_packed_attestation: Mutex<Option<PackedAttestationConfig>>,
+    pending_packed_attestation: Mutex<AttestationQueue>,
     apply_packed_attestation_fn: Mutex<Option<ApplyPackedAttestationFn>>,
     presence: Mutex<PresenceState>,
     last_event: Mutex<String>,
@@ -267,7 +319,7 @@ impl ControlState {
             factory_reset: Mutex::new("idle"),
             committed: Mutex::new(CommittedAuthenticatorState::default()),
             pending_algorithms: Mutex::new(AlgorithmQueue::default()),
-            pending_packed_attestation: Mutex::new(None),
+            pending_packed_attestation: Mutex::new(AttestationQueue::default()),
             apply_packed_attestation_fn: Mutex::new(None),
             presence: Mutex::default(),
             last_event: Mutex::new("Started".to_string()),
@@ -315,21 +367,50 @@ impl ControlState {
         *state = CommittedAuthenticatorState {
             snapshot,
             get_info,
-            profile_available: profile.is_ok(),
-            packed_attestation: profile
-                .ok()
-                .flatten()
-                .or(applied)
-                .unwrap_or(state.packed_attestation),
+            packed_attestation: match &profile {
+                crate::attestation::BatchProfile::Generated(cfg) => *cfg,
+                _ => applied.unwrap_or(state.packed_attestation),
+            },
+            profile,
             disabled_cred_algs,
             disabled_ps_algs,
         };
     }
 
-    fn edit_algorithms(&self, scope: usize, edit: impl FnOnce(&mut AlgorithmPatch)) {
+    fn edit_algorithms(
+        &self,
+        scope: usize,
+        field: Option<i64>,
+        edit: impl FnOnce(&mut AlgorithmPatch),
+    ) -> Result<u64, String> {
         let mut queue = self.pending_algorithms.lock().unwrap();
-        queue.revision += 1;
-        edit(&mut queue.pending.get_or_insert_with(Default::default)[scope]);
+        let mut patch = queue
+            .pending
+            .as_ref()
+            .map(|p| p[scope].clone())
+            .unwrap_or_default();
+        edit(&mut patch);
+        if scope == 0 {
+            let mut disabled = self.disabled_cred_algs();
+            patch.clone().apply(&mut disabled);
+            crate::env::validate_credentials(&disabled)
+                .map_err(|_| "Keep at least one credential algorithm enabled".to_string())?;
+        }
+        queue.pending.get_or_insert_with(Default::default)[scope] = patch;
+        let AlgorithmQueue {
+            fields, revisions, ..
+        } = &mut *queue;
+        fields.retain(|&(s, key), old| {
+            if s == scope && (field.is_none() || field == key) {
+                revisions.outcomes.insert(*old, "superseded");
+                false
+            } else {
+                true
+            }
+        });
+        let id = revisions.append();
+        fields.insert((scope, field), id);
+        Ok(id)
     }
 
     pub fn has_pending_algorithms(&self) -> bool {
@@ -346,7 +427,64 @@ impl ControlState {
         let [credential, preview] = queue.pending.take()?;
         credential.apply(&mut cred);
         preview.apply(&mut ps);
-        Some((queue.revision, cred, ps))
+        queue.applying = std::mem::take(&mut queue.fields).into_values().collect();
+        let AlgorithmQueue {
+            applying,
+            revisions,
+            ..
+        } = &mut *queue;
+        for &id in applying.iter() {
+            revisions.outcomes.insert(id, "applying");
+        }
+        Some((revisions.latest, cred, ps))
+    }
+
+    pub fn finish_algorithms(&self, id: u64, ok: bool) {
+        let mut queue = self.pending_algorithms.lock().unwrap();
+        if queue.applying.contains(&id) {
+            for revision in std::mem::take(&mut queue.applying) {
+                queue.revisions.finish(revision, ok);
+            }
+        }
+    }
+
+    pub fn revision(&self, kind: &str, id: Option<u64>) -> Option<(u64, &'static str)> {
+        let lookup = |r: &Revisions| {
+            let id = id.unwrap_or(r.latest);
+            r.outcomes.get(&id).map(|v| (id, *v))
+        };
+        match kind {
+            "algorithms" => lookup(&self.pending_algorithms.lock().unwrap().revisions),
+            "attestation" => lookup(&self.pending_packed_attestation.lock().unwrap().revisions),
+            _ => None,
+        }
+    }
+
+    fn update_reply(
+        &self,
+        kind: &str,
+        id: u64,
+        body: impl FnOnce() -> String,
+    ) -> (&'static str, &'static str, String) {
+        let status = self
+            .revision(kind, Some(id))
+            .map(|r| r.1)
+            .unwrap_or("expired");
+        let code = match status {
+            "committed" => "200 OK",
+            "failed" => "500 Internal Server Error",
+            "queued" | "applying" => "202 Accepted",
+            _ => "409 Conflict",
+        };
+        let json = if status == "committed" {
+            body()
+        } else {
+            format!(
+                r#"{{"kind":"{kind}","revision":{id},"state":"{status}","pending":{}}}"#,
+                matches!(status, "queued" | "applying")
+            )
+        };
+        (code, "application/json", json)
     }
 
     pub fn set_persist_algorithms_fn<F>(&self, f: F)
@@ -377,7 +515,7 @@ impl ControlState {
         scope: &str,
         alg: i64,
         enabled: bool,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         match scope {
             "credential" | "cred" => {
                 let valid = opensk::ctap::SUPPORTED_CRED_PARAMS
@@ -386,29 +524,29 @@ impl ControlState {
                 if !valid {
                     return Err(format!("Unknown credential COSE algorithm: {alg}"));
                 }
-                self.edit_algorithms(0, |patch| {
+                let id = self.edit_algorithms(0, Some(alg), |patch| {
                     patch.toggles.insert(alg, enabled);
-                });
+                })?;
                 self.record_event(&format!(
                     "Credential algorithm {} ({alg}) {}",
                     cred_alg_meta(alg).0,
                     if enabled { "ENABLED" } else { "DISABLED" }
                 ));
-                Ok(())
+                Ok(id)
             }
             "preview_sign" | "previewSign" | "ps" => {
                 if !opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(&alg) {
                     return Err(format!("Unknown previewSign COSE algorithm: {alg}"));
                 }
-                self.edit_algorithms(1, |patch| {
+                let id = self.edit_algorithms(1, Some(alg), |patch| {
                     patch.toggles.insert(alg, enabled);
-                });
+                })?;
                 self.record_event(&format!(
                     "previewSign algorithm {} ({alg}) {}",
                     preview_sign_alg_meta(alg).0,
                     if enabled { "ENABLED" } else { "DISABLED" }
                 ));
-                Ok(())
+                Ok(id)
             }
             _ => Err(format!(
                 "Invalid scope '{scope}' (expected 'credential' or 'preview_sign')"
@@ -416,7 +554,7 @@ impl ControlState {
         }
     }
 
-    pub fn set_disabled_algorithms(&self, scope: &str, disabled: Vec<i64>) -> Result<(), String> {
+    pub fn set_disabled_algorithms(&self, scope: &str, disabled: Vec<i64>) -> Result<u64, String> {
         match scope {
             "credential" | "cred" => {
                 let filtered: Vec<i64> = disabled
@@ -427,12 +565,12 @@ impl ControlState {
                             .any(|p| p.alg as i64 == *alg)
                     })
                     .collect();
-                self.edit_algorithms(0, |patch| {
+                let id = self.edit_algorithms(0, None, |patch| {
                     patch.replace = Some(filtered);
                     patch.toggles.clear();
-                });
+                })?;
                 self.record_event("Updated enabled credential algorithms");
-                Ok(())
+                Ok(id)
             }
             "preview_sign" | "previewSign" | "ps" => {
                 let filtered: Vec<i64> = disabled
@@ -441,12 +579,12 @@ impl ControlState {
                         opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS.contains(alg)
                     })
                     .collect();
-                self.edit_algorithms(1, |patch| {
+                let id = self.edit_algorithms(1, None, |patch| {
                     patch.replace = Some(filtered);
                     patch.toggles.clear();
-                });
+                })?;
                 self.record_event("Updated enabled previewSign algorithms");
-                Ok(())
+                Ok(id)
             }
             _ => Err(format!(
                 "Invalid scope '{scope}' (expected 'credential' or 'preview_sign')"
@@ -454,17 +592,17 @@ impl ControlState {
         }
     }
 
-    pub fn apply_algorithm_preset(&self, scope: &str, preset: &str) -> Result<(), String> {
+    pub fn apply_algorithm_preset(&self, scope: &str, preset: &str) -> Result<u64, String> {
         match scope {
             "credential" | "cred" => {
                 let (disabled, _) = crate::metadata::preset_disabled_algorithms(preset)
                     .ok_or_else(|| format!("Unknown credential preset '{preset}'"))?;
-                self.edit_algorithms(0, |patch| {
+                let id = self.edit_algorithms(0, None, |patch| {
                     patch.replace = Some(disabled);
                     patch.toggles.clear();
-                });
+                })?;
                 self.record_event(&format!("Applied credential algorithm preset: {preset}"));
-                Ok(())
+                Ok(id)
             }
             "preview_sign" | "previewSign" | "ps" => {
                 let all = opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS;
@@ -477,12 +615,12 @@ impl ControlState {
                     _ => return Err(format!("Unknown previewSign preset '{preset}'")),
                 };
                 let disabled: Vec<i64> = all.iter().copied().filter(|&a| !keep(a)).collect();
-                self.edit_algorithms(1, |patch| {
+                let id = self.edit_algorithms(1, None, |patch| {
                     patch.replace = Some(disabled);
                     patch.toggles.clear();
-                });
+                })?;
                 self.record_event(&format!("Applied previewSign algorithm preset: {preset}"));
-                Ok(())
+                Ok(id)
             }
             _ => Err(format!(
                 "Invalid scope '{scope}' (expected 'credential' or 'preview_sign')"
@@ -687,18 +825,22 @@ impl ControlState {
     }
 
     pub fn u2f_wait(&self) -> Option<PresenceOwner> {
-        self.presence
-            .lock()
-            .unwrap()
+        let state = self.presence.lock().unwrap();
+        state
             .waiting
             .filter(|owner| matches!(owner, PresenceOwner::HidU2f(_) | PresenceOwner::CcidU2f))
     }
 
     pub fn begin_up_wait(&self, owner: PresenceOwner) {
+        self.begin_request(owner, None)
+    }
+
+    pub fn begin_request(&self, owner: PresenceOwner, request: Option<[u8; 32]>) {
         let mut state = self.presence.lock().unwrap();
-        if state.waiting == Some(owner) {
+        if state.waiting == Some(owner) && state.request == request {
             return;
         }
+        state.request = request;
         state.waiting = Some(owner);
         state.decision = None;
         self.waiting_for_up.store(true, Ordering::Relaxed);
@@ -706,8 +848,19 @@ impl ControlState {
         self.record_event("Waiting for user presence (Web Touch or GPIO)");
     }
 
+    pub fn finish_prompt(&self, owner: PresenceOwner) {
+        self.close_prompt(owner, false);
+    }
+
     pub fn end_up_wait(&self, owner: PresenceOwner) {
+        self.close_prompt(owner, true);
+    }
+
+    fn close_prompt(&self, owner: PresenceOwner, cancelled: bool) {
         let mut state = self.presence.lock().unwrap();
+        if cancelled {
+            state.denied.retain(|(o, _, _)| *o != owner);
+        }
         if state.waiting == Some(owner) {
             state.waiting = None;
             state.decision = None;
@@ -720,9 +873,67 @@ impl ControlState {
         if state.waiting.is_none() {
             return;
         }
-        state.decision = Some(decision);
+        if decision == UpDecision::Decline
+            && matches!(
+                state.waiting,
+                Some(PresenceOwner::HidU2f(_) | PresenceOwner::CcidU2f)
+            )
+        {
+            let owner = state.waiting.take().unwrap();
+            let request = state.request.take().unwrap_or_default();
+            if state.denied.len() >= 64 {
+                state.denied.pop_front();
+            }
+            state.denied.push_back((owner, request, Instant::now()));
+            state.decision = None;
+            self.waiting_for_up.store(false, Ordering::Relaxed);
+        } else {
+            state.decision = Some(decision);
+        }
         drop(state);
         self.record_event(&format!("User presence {decision:?} via {source}"));
+    }
+
+    pub fn disconnect_legacy_hid(&self) {
+        self.presence
+            .lock()
+            .unwrap()
+            .denied
+            .retain(|(owner, _, _)| !matches!(owner, PresenceOwner::HidU2f(_)));
+    }
+
+    pub fn poll_u2f(
+        &self,
+        owner: PresenceOwner,
+        request: [u8; 32],
+        needs_up: bool,
+    ) -> Option<UpDecision> {
+        let mut state = self.presence.lock().unwrap();
+        // Same lifetime as the pinned OpenSK U2F prompt. A new wait on
+        // another interface must not erase a terminal response.
+        state
+            .denied
+            .retain(|(_, _, at)| at.elapsed() < Duration::from_secs(10));
+        if let Some(i) = state
+            .denied
+            .iter()
+            .position(|(o, r, _)| *o == owner && *r == request)
+        {
+            state.denied.remove(i);
+            return Some(UpDecision::Decline);
+        }
+        if !needs_up || state.waiting != Some(owner) || state.request != Some(request) {
+            return None;
+        }
+        let decision = state
+            .decision
+            .take()
+            .or_else(|| (self.up_mode() == UpMode::Auto).then_some(UpDecision::Approve));
+        if decision.is_some() {
+            state.waiting = None;
+            self.waiting_for_up.store(false, Ordering::Relaxed);
+        }
+        decision
     }
 
     pub fn approve_up(&self, source: &str) {
@@ -861,43 +1072,56 @@ impl ControlState {
         if !matches!(profile, "composite" | "ccid" | "hid") {
             return Err("profile must be 'composite', 'ccid', or 'hid'".to_string());
         }
-        self.record_event(&format!("Switching USB interface profile to '{profile}'..."));
-        self.cold_boot_requested.store(true, Ordering::SeqCst);
-        let _ccid_guard = self.pause_ccid_for_gadget_reconfig();
-
-        if let Ok(existing) = fs::read_to_string("/etc/default/fidont-pi") {
-            let mut found = false;
-            let mut updated: Vec<String> = existing
-                .lines()
-                .map(|l| {
-                    if l.starts_with("FIDONT_USB_PROFILE=") {
-                        found = true;
-                        format!("FIDONT_USB_PROFILE={profile}")
-                    } else {
-                        l.to_string()
+        let previous = fs::read_to_string("/run/fidont-usb-profile")
+            .map_err(|e| format!("Cannot read current USB profile: {e}"))?;
+        let result = profile_transaction(
+            std::path::Path::new("/etc/default/fidont-pi"),
+            previous.trim(),
+            profile,
+            |target| {
+                self.cold_boot_requested.store(true, Ordering::SeqCst);
+                let output = {
+                    let _guard = self.pause_ccid_for_gadget_reconfig();
+                    if self.ccid_fds_open.load(Ordering::SeqCst) {
+                        return Err("CCID endpoints still open".into());
                     }
-                })
-                .collect();
-            if !found {
-                updated.push(format!("FIDONT_USB_PROFILE={profile}"));
+                    Command::new(&self.gadget_script)
+                        .args(["set-profile", target])
+                        .output()
+                        .map_err(|e| e.to_string())?
+                };
+                if !output.status.success() {
+                    return Err(format!(
+                        "set-profile {target} failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                // FunctionFS descriptors can only be supplied once the guard drops.
+                for _ in 0..40 {
+                    if Command::new(&self.gadget_script)
+                        .args(["verify-profile", target])
+                        .output()
+                        .map_err(|e| e.to_string())?
+                        .status
+                        .success()
+                    {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+                Err(format!("USB interfaces did not become ready for {target}"))
+            },
+        );
+        match result {
+            Ok(()) => {
+                let msg = format!("USB profile active: {profile}");
+                self.record_event(&msg);
+                Ok(msg)
             }
-            let _ = fs::write("/etc/default/fidont-pi", updated.join("\n") + "\n");
-        }
-
-        let output = Command::new(&self.gadget_script)
-            .args(["set-profile", profile])
-            .output()
-            .map_err(|e| format!("Failed to run {}: {e}", self.gadget_script.display()))?;
-        if output.status.success() {
-            let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            self.record_event(&format!("USB profile active: {profile}"));
-            Ok(if msg.is_empty() { "ok".to_string() } else { msg })
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !err.is_empty() { err } else { out };
-            self.push_log(format!("[usb] Profile switch failed: {detail}"));
-            Err(detail)
+            Err(err) => {
+                self.push_log(format!("[usb] {err}"));
+                Err(err)
+            }
         }
     }
 
@@ -908,24 +1132,32 @@ impl ControlState {
 
     /// Records a requested packed attestation change without modifying the applied/published
     /// configuration until provisioning and persistence succeed.
-    pub fn request_packed_attestation(&self, cfg: PackedAttestationConfig) {
-        *self.pending_packed_attestation.lock().unwrap() = Some(cfg);
+    pub fn request_packed_attestation(&self, cfg: PackedAttestationConfig) -> u64 {
+        let mut q = self.pending_packed_attestation.lock().unwrap();
+        let id = q.revisions.enqueue();
+        q.pending = Some(cfg);
+        drop(q);
         self.record_event(&format!(
             "Packed attestation change requested: batch={} / root+leaf={}",
             cfg.batch_key.label(),
             cfg.cert_sig.label()
         ));
+        id
     }
-
     pub fn pending_packed_attestation(&self) -> Option<PackedAttestationConfig> {
-        *self.pending_packed_attestation.lock().unwrap()
+        let q = self.pending_packed_attestation.lock().unwrap();
+        q.pending.or(q.applying)
     }
-
-    pub fn clear_pending_packed_attestation(&self, expected: PackedAttestationConfig) {
-        let mut guard = self.pending_packed_attestation.lock().unwrap();
-        if *guard == Some(expected) {
-            *guard = None;
-        }
+    pub fn take_attestation(&self) -> Option<(u64, PackedAttestationConfig)> {
+        let mut q = self.pending_packed_attestation.lock().unwrap();
+        let cfg = q.pending.take()?;
+        q.applying = Some(cfg);
+        Some((q.revisions.applying(), cfg))
+    }
+    pub fn finish_attestation(&self, id: u64, ok: bool) {
+        let mut q = self.pending_packed_attestation.lock().unwrap();
+        q.applying = None;
+        q.revisions.finish(id, ok);
     }
 
     pub fn set_apply_packed_attestation_fn<F>(&self, f: F)
@@ -945,10 +1177,16 @@ impl ControlState {
 
     pub fn packed_attestation_json(&self) -> String {
         let state = self.committed_state();
-        if !state.profile_available {
-            return "null".into();
+        Self::profile_json(&state)
+    }
+
+    fn profile_json(state: &CommittedAuthenticatorState) -> String {
+        match &state.profile {
+            crate::attestation::BatchProfile::Generated(cfg) => {
+                Self::packed_attestation_json_from(*cfg)
+            }
+            other => format!(r#"{{"mode":"{}"}}"#, other.name()),
         }
-        Self::packed_attestation_json_from(state.packed_attestation)
     }
 
     fn packed_attestation_json_from(cfg: PackedAttestationConfig) -> String {
@@ -965,12 +1203,9 @@ impl ControlState {
     /// A GET never acquires CTAP or writes back to the committed state.
     pub fn mds3_metadata_json(&self) -> Option<String> {
         let state = self.committed_state();
-        if !state.profile_available {
-            return None;
-        }
-        Some(generate_mds3_metadata_json(
+        Some(metadata_for_profile(
             state.get_info.as_ref()?,
-            state.packed_attestation,
+            &state.profile,
         ))
     }
 
@@ -1002,17 +1237,12 @@ impl ControlState {
         let (vh_running, usbipd_running) = detect_daemons_running();
         let vhci_loopback = detect_vhci_attached();
         let state = self.committed_state();
+        let packed_att_json = Self::profile_json(&state);
         let snap = state.snapshot;
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
         let algs_json =
             Self::algorithms_json_from(&state.disabled_cred_algs, &state.disabled_ps_algs);
-        let packed_att_json = if state.profile_available {
-            Self::packed_attestation_json_from(state.packed_attestation)
-        } else {
-            "null".into()
-        };
-
         let build_json = build_info_object_json();
 
         format!(
@@ -1084,6 +1314,8 @@ const IDENTITY_PARTS: &[&str] = &[
     BUILD_FIDONT_COMMIT,
     "\",\"source_sha256\":\"",
     env!("FIDONT_SOURCE_SHA256"),
+    "\",\"vendor_sha256\":\"",
+    env!("FIDONT_VENDOR_SHA256"),
     "\",\"opensk_commit\":\"",
     BUILD_OPENSK_COMMIT,
     "\",\"rust_toolchain\":\"",
@@ -1135,12 +1367,13 @@ pub static BUILD_IDENTITY_MARKER: &str = match std::str::from_utf8(&IDENTITY_BYT
 pub fn build_info_object_json() -> String {
     format!(
         concat!(
-            "{{\"fidont_commit\":\"{}\",\"source_sha256\":\"{}\",\"opensk_commit\":\"{}\",\"rust_toolchain\":\"{}\",",
+            "{{\"fidont_commit\":\"{}\",\"source_sha256\":\"{}\",\"vendor_sha256\":\"{}\",\"opensk_commit\":\"{}\",\"rust_toolchain\":\"{}\",",
             "\"target\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_float_profile\":\"{}\",",
             "\"fndsa_keygen_version\":{},\"fndsa_self_check\":{}}}"
         ),
         json_escape(BUILD_FIDONT_COMMIT),
         env!("FIDONT_SOURCE_SHA256"),
+        env!("FIDONT_VENDOR_SHA256"),
         json_escape(BUILD_OPENSK_COMMIT),
         json_escape(BUILD_RUST_TOOLCHAIN),
         json_escape(BUILD_TARGET),
@@ -1728,27 +1961,14 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             };
             match (batch_res, sig_res) {
                 (Ok(batch_key), Ok(cert_sig)) => {
-                    control.request_packed_attestation(PackedAttestationConfig {
+                    let revision = control.request_packed_attestation(PackedAttestationConfig {
                         batch_key,
                         cert_sig,
                     });
-                    match control.try_apply_packed_attestation() {
-                        Ok(()) if control.pending_packed_attestation().is_some() => (
-                            "202 Accepted",
-                            "application/json",
-                            r#"{"pending":true}"#.into(),
-                        ),
-                        Ok(()) => (
-                            "200 OK",
-                            "application/json",
-                            control.packed_attestation_json(),
-                        ),
-                        Err(err) => (
-                            "500 Internal Server Error",
-                            "application/json",
-                            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
-                        ),
-                    }
+                    let _ = control.try_apply_packed_attestation();
+                    control.update_reply("attestation", revision, || {
+                        control.packed_attestation_json()
+                    })
                 }
                 (Err(e), _) | (_, Err(e)) => (
                     "400 Bad Request",
@@ -1762,9 +1982,25 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             None => (
                 "503 Service Unavailable",
                 "application/json",
-                r#"{"error":"authenticator GetInfo or packed profile unavailable"}"#.to_string(),
+                r#"{"error":"authenticator GetInfo unavailable"}"#.to_string(),
             ),
         },
+        ("GET", "/api/revision") => {
+            let kind = query_param(target, "kind").unwrap_or("");
+            let id = query_param(target, "revision").and_then(|v| v.parse().ok());
+            match id.and_then(|v| control.revision(kind, Some(v))) {
+                Some((id, status)) => (
+                    "200 OK",
+                    "application/json",
+                    format!(r#"{{"kind":"{kind}","revision":{id},"state":"{status}"}}"#),
+                ),
+                None => (
+                    "404 Not Found",
+                    "application/json",
+                    r#"{"error":"unknown or expired revision"}"#.into(),
+                ),
+            }
+        }
         ("GET", "/api/algorithms") => ("200 OK", "application/json", control.algorithms_json()),
         ("POST", "/api/algorithms") => {
             let scope = query_param(target, "scope").unwrap_or("credential");
@@ -1802,19 +2038,10 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 Err("Provide alg & enable, preset, or disabled query parameter".to_string())
             };
             match res {
-                Ok(()) => match control.try_persist_algorithms() {
-                    Ok(()) if control.has_pending_algorithms() => (
-                        "202 Accepted",
-                        "application/json",
-                        r#"{"pending":true}"#.into(),
-                    ),
-                    Ok(()) => ("200 OK", "application/json", control.algorithms_json()),
-                    Err(err) => (
-                        "500 Internal Server Error",
-                        "application/json",
-                        format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
-                    ),
-                },
+                Ok(id) => {
+                    let _ = control.try_persist_algorithms();
+                    control.update_reply("algorithms", id, || control.algorithms_json())
+                }
                 Err(err) => (
                     "400 Bad Request",
                     "application/json",
@@ -1822,7 +2049,11 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
-        _ => ("404 Not Found", "application/json", "{\"error\":\"not found\"}".to_string()),
+        _ => (
+            "404 Not Found",
+            "application/json",
+            "{\"error\":\"not found\"}".to_string(),
+        ),
     };
 
     let extra_hdr = if path == "/api/metadata"
@@ -2348,13 +2579,15 @@ async function pollStatus() {
     const psOn = psList.filter(x => x.enabled).length;
     document.getElementById('stFnDsa').textContent = `${s.fndsa_backend} · keygen v${s.fndsa_keygen_version} · ${s.fndsa_validation}`;
     document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
-    if (s.packed_attestation) {
+    if (s.packed_attestation?.batch_key) {
       const pa = s.packed_attestation;
       document.getElementById('stPackedAtt').textContent = `${pa.batch_key_label} / ${pa.cert_sig_label}`;
       const selB = document.getElementById('selBatchKey');
       const selS = document.getElementById('selCertSig');
       if (document.activeElement !== selB && selB.value !== pa.batch_key) selB.value = pa.batch_key;
       if (document.activeElement !== selS && selS.value !== pa.cert_sig) selS.value = pa.cert_sig;
+    } else {
+      document.getElementById('stPackedAtt').textContent = s.packed_attestation?.mode || 'Unavailable';
     }
 
     renderAlgorithms(credList, psList);
@@ -2489,10 +2722,24 @@ async function pollLogs() {
 
 async function post(url) {
   const r = await fetch(url, { method: 'POST' });
+  if (r.status === 202 && /^\/api\/(algorithms|attestation)\?/.test(url)) {
+    const {kind, revision} = await r.json();
+    for (let i = 0; i < 180; i++) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const response = await fetch(`/api/revision?kind=${kind}&revision=${revision}`, {cache: 'no-store'});
+      const {state} = await response.json();
+      if (state === 'queued' || state === 'applying') {
+        if (i === 179) alert(`Update ${revision} is still pending. Refresh to check its status.`);
+        continue;
+      }
+      if (state !== 'committed') alert(`Update ${revision} ${state || 'expired'}`);
+      break;
+    }
+  }
   if (!r.ok) {
     try {
       const j = await r.json();
-      if (j.error) alert(j.error);
+      if (j.error || j.state) alert(j.error || j.state);
     } catch (_) {}
   }
   pollStatus();
@@ -2697,6 +2944,26 @@ mod build_info_tests {
     use super::*;
 
     #[test]
+    fn equal_attestation_requests_keep_distinct_outcomes() {
+        let state = ControlState::new(UpMode::Auto, 0, false, PathBuf::new());
+        let first = state.request_packed_attestation(Default::default());
+        assert_eq!(state.take_attestation().unwrap().0, first);
+        let next = state.request_packed_attestation(Default::default());
+        state.finish_attestation(first, false);
+        assert_eq!(
+            state.revision("attestation", Some(first)),
+            Some((first, "failed"))
+        );
+        assert_eq!(state.revision("attestation", None), Some((next, "queued")));
+        assert_eq!(state.take_attestation().unwrap().0, next);
+        state.finish_attestation(next, true);
+        assert_eq!(
+            state.revision("attestation", None),
+            Some((next, "committed"))
+        );
+    }
+
+    #[test]
     fn test_build_info_json_and_status_embed_compiled_identity() {
         assert_eq!(BUILD_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(BUILD_VERSION, "0.2.15");
@@ -2770,4 +3037,97 @@ mod presence_tests {
         control.end_up_wait(PresenceOwner::Ccid(next));
         assert!(!control.waiting_for_up.load(Ordering::Relaxed));
     }
+}
+
+fn profile_transaction(
+    path: &std::path::Path,
+    previous: &str,
+    profile: &str,
+    mut activate: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if ![previous, profile]
+        .iter()
+        .all(|v| matches!(*v, "hid" | "ccid" | "composite"))
+    {
+        return Err("Invalid USB profile".into());
+    }
+    let original = fs::read_to_string(path).map_err(|e| format!("Read USB settings: {e}"))?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    let mut next = String::new();
+    for line in original.split_inclusive('\n') {
+        let assignment = line
+            .trim_start()
+            .strip_prefix("export ")
+            .unwrap_or(line.trim_start());
+        if !assignment.starts_with("FIDONT_USB_PROFILE=") {
+            next.push_str(line);
+        }
+    }
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&format!("FIDONT_USB_PROFILE={profile}\n"));
+    let change = activate(profile).and_then(|_| {
+        if fs::read_to_string(path).map_err(|e| e.to_string())? != original {
+            return Err("USB settings changed concurrently".into());
+        }
+        crate::publish_file(path, false, mode, |file| {
+            file.write_all(next.as_bytes()).map_err(|e| e.to_string())
+        })
+    });
+    if let Err(err) = change {
+        return match activate(previous) {
+            Ok(()) => Err(format!("{err}. Restored {previous}")),
+            Err(rollback) => Err(format!("{err}. Failed to restore {previous}: {rollback}")),
+        };
+    }
+    Ok(())
+}
+
+#[test]
+fn usb_profile_transaction_preserves_settings_on_failure() {
+    let path = std::env::temp_dir().join(format!("fidont-profile-{}", rand::random::<u64>()));
+    let original = "OTHER=keep\nFIDONT_USB_PROFILE=hid\n";
+    fs::write(&path, original).unwrap();
+    let mut calls = Vec::new();
+    assert!(
+        profile_transaction(&path, "hid", "ccid", |p| {
+            calls.push(p.to_owned());
+            if p == "ccid" {
+                Err("offline".into())
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
+    );
+    assert_eq!(calls, ["ccid", "hid"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(
+        profile_transaction(&path, "hid", "ccid", |p| {
+            if p == "ccid" {
+                fs::write(&path, "edited").unwrap();
+            }
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+    fs::write(&path, original).unwrap();
+    profile_transaction(&path, "hid", "composite", |_| Ok(())).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "OTHER=keep\nFIDONT_USB_PROFILE=composite\n"
+    );
+    fs::remove_file(path).unwrap();
 }

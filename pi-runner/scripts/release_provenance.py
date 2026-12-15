@@ -15,6 +15,38 @@ PROFILE = {
 }
 
 
+def management_files(root, rev, pi):
+    """Read tools from Git objects at the Cargo pin, ignoring worktree edits."""
+    import os
+    import subprocess
+    cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    repos = [Path(os.environ.get("OPENSK_ROOT", root.parent / "OpenSK")),
+             *cargo.glob("git/checkouts/opensk-*/" + rev[:7])]
+    names = ["tools/configure.py", "tools/authenticator_config.py", "tools/gen_key_materials.sh",
+             "tools/openssl/fidont.conf", "tools/openssl/root-ca.conf", "tools/openssl/signing-ca.conf"]
+    for repo in repos:
+        if not repo.is_dir():
+            continue
+        try:
+            files = {n: subprocess.check_output(["git", "-C", repo, "show", f"{rev}:{n}"],
+                                                stderr=subprocess.DEVNULL) for n in names}
+            break
+        except subprocess.CalledProcessError:
+            continue
+    else:
+        raise RuntimeError(f"Missing OpenSK management tools at {rev}")
+    files["tools/requirements.txt"] = b"colorama\ncryptography\nfido2\nhid\ntqdm\n"
+    for name in ["README.md", "bin/fidont-vm", *[p.relative_to(root).as_posix()
+                 for p in (root / "metadata").rglob("*") if p.is_file() and p.name != ".DS_Store"]]:
+        files[name] = (root / name).read_bytes()
+    if pi:
+        for unit in ("fidont-pi", "fidont-usb-gadget", "virtualhere-fidont"):
+            name = f"pi-runner/systemd/{unit}.service"
+            files[name] = (root / name).read_bytes()
+        files["install-pi5.sh"] = (root / "pi-runner/install-pi5.sh").read_bytes()
+    return files
+
+
 def file_record(path: Path) -> dict:
     if path.is_symlink() or not path.is_file():
         raise RuntimeError(f"Missing or non-regular artifact: {path}")
@@ -33,8 +65,7 @@ def check_record(name, recorded, actual):
         raise RuntimeError(f"Missing or mismatched size/SHA-256 for {name}")
 
 
-def extract_binary_build_identity(data: bytes) -> dict | None:
-    prefix = b"FIDONT_BUILD_IDENTITY="
+def extract_binary_build_identity(data: bytes, prefix=b"FIDONT_BUILD_IDENTITY=") -> dict | None:
     index = data.find(prefix + b"{")
     if index < 0:
         return None
@@ -54,6 +85,7 @@ def verify_identity(name, identity, expected, arch):
         "rust_toolchain": expected["rust_toolchain"],
         "target": TARGETS[arch],
         "source_sha256": expected["source_sha256"],
+        "vendor_sha256": expected["vendor_sha256"],
         **PROFILE,
     }
     for key, value in required.items():
@@ -85,7 +117,7 @@ def source_files(root):
     root = Path(root)
     for pattern in ("pi-runner/Cargo.toml", "pi-runner/Cargo.lock", "pi-runner/build.rs",
                     "pi-runner/rust-toolchain.toml", "pi-runner/*.sh", "pi-runner/src/**/*",
-                    "pi-runner/tests/**/*", "pi-runner/scripts/**/*", "metadata/*.json"):
+                    "pi-runner/systemd/**/*", "pi-runner/tests/**/*", "pi-runner/scripts/**/*", "metadata/*.json"):
         for p in root.glob(pattern):
             if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store":
                 yield p.relative_to(root).as_posix()
@@ -93,7 +125,7 @@ def source_files(root):
 
 def inventory_digest(records):
     selected = {k: v["sha256"] for k, v in records.items()
-                if k.startswith(("pi-runner/src/", "pi-runner/tests/", "pi-runner/scripts/"))
+                if k.startswith(("pi-runner/src/", "pi-runner/systemd/", "pi-runner/tests/", "pi-runner/scripts/"))
                 or re.fullmatch(r"pi-runner/(Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|[^/]+\.sh)|metadata/[^/]+\.json", k)}
     if not {"pi-runner/src/main.rs", "pi-runner/src/lib.rs", "pi-runner/build.rs"} <= selected.keys():
         raise RuntimeError("Incomplete runner sources")
@@ -118,5 +150,52 @@ def verify_algorithms(status, info):
         raise RuntimeError(f"Ordered GetInfo algorithms mismatch: {expected} vs {actual}")
 
 
+def vendor_digest(records):
+    config = "pi-runner/.cargo/config.toml"
+    inputs = {k: v["sha256"] for k, v in records.items()
+              if k == config or k.startswith("pi-runner/vendor/")}
+    if config not in inputs or len(inputs) < 2:
+        raise RuntimeError("Missing offline vendor tree or Cargo configuration")
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def vendor_tree(runner):
+    vendor = runner / "vendor"
+    records = {"pi-runner/vendor/" + k: v for k, v in bundle_inventory(vendor).items()}
+    records["pi-runner/.cargo/config.toml"] = file_record(runner / ".cargo/config.toml")
+    return vendor_digest(records)
+
+
+def locked_vendor_digest(runner):
+    import tempfile
+    import subprocess
+    import shutil
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+            shutil.copyfile(runner / name, stage / name)
+        (stage / "src").mkdir()
+        (stage / "src/main.rs").touch()
+        (stage / ".cargo").mkdir()
+        with (stage / ".cargo/config.toml").open("wb") as config:
+            subprocess.run(["cargo", "vendor", "--locked", "--offline", "vendor"],
+                           cwd=stage, stdout=config, stderr=subprocess.PIPE, check=True)
+        return vendor_tree(stage)
+
+
+def verify_helper(data, expected, arch):
+    identity = extract_binary_build_identity(data, b"FIDONT_PROVISION_IDENTITY=")
+    required = {k: expected[k] for k in ("fidont_vm_commit", "source_sha256", "vendor_sha256", "rust_toolchain")}
+    required["target"] = TARGETS[arch]
+    if identity != required:
+        raise RuntimeError(f"Missing or incorrect {arch} provisioning identity")
+    return identity
+
+
 if __name__ == "__main__":
+    import sys
+    if "--vendor" in sys.argv:
+        runner = Path(__file__).resolve().parents[1]
+        print(vendor_tree(runner) if (runner / "vendor").is_dir() else "unvendored")
+        sys.exit(0)
     print(source_digest(Path(__file__).resolve().parents[2]))

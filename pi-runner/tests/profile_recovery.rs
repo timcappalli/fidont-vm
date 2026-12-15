@@ -1,0 +1,277 @@
+use fidont_pi::attestation::{
+    BatchKeyAlg, CertSigAlg, PACKED_PROFILE, PackedAttestationConfig, generate_packed_attestation,
+    read_profile,
+};
+use fidont_pi::control::{ControlState, UpMode};
+use fidont_pi::env::PiEnv;
+use fidont_pi::hid::{MemoryHidTransport, SharedHid};
+use opensk::api::persist::Persist;
+use std::{fs, path::PathBuf, process::Command, sync::Arc};
+
+#[test]
+fn offline_migration_and_verified_external_root() {
+    let dir = std::env::temp_dir().join(format!("fidont-recovery-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let original = dir.join("store.bin");
+    let migrated = dir.join("migrated.bin");
+    let root = dir.join("root.pem");
+    let open = |path: PathBuf| {
+        PiEnv::new(
+            Some(path),
+            SharedHid::new(MemoryHidTransport::default()),
+            Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new())),
+        )
+        .unwrap()
+    };
+    fs::write(&original, vec![0xff; 32 * 4096]).unwrap();
+    let tool = env!("CARGO_BIN_EXE_fidont-provision-store");
+    assert!(
+        Command::new(tool)
+            .arg("--store")
+            .arg(&original)
+            .args(["--migrate-store", "--out"])
+            .arg(&migrated)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read(&original).unwrap(), vec![0xff; 32 * 4096]);
+    let alias = dir.join("alias.bin");
+    fs::hard_link(&original, &alias).unwrap();
+    let before = fs::metadata(&dir).unwrap().permissions();
+    let saved = fs::read(&migrated).unwrap();
+    for dest in [&original, &alias, &migrated] {
+        assert!(
+            !Command::new(tool)
+                .arg("--store")
+                .arg(&original)
+                .args(["--migrate-store", "--out"])
+                .arg(dest)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert_eq!(fs::metadata(&dir).unwrap().permissions(), before);
+    assert_eq!(fs::read(&original).unwrap(), vec![0xff; 32 * 4096]);
+    assert_eq!(fs::read(&migrated).unwrap(), saved);
+    let mut env = open(migrated.clone());
+    let generated = generate_packed_attestation(
+        PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P256,
+            cert_sig: CertSigAlg::P256,
+        },
+        &[0; 16],
+    )
+    .unwrap();
+    env.install_packed(&generated).unwrap();
+    env.remove(PACKED_PROFILE).unwrap();
+    assert_eq!(read_profile(&env).name(), "unknown");
+    drop(env);
+    let pem = |der: &[u8]| {
+        let encoded = fidont_pi::metadata::base64_encode(der);
+        let lines = encoded
+            .as_bytes()
+            .chunks(64)
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(
+            &root,
+            format!("-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+    };
+    let bind = || {
+        Command::new(tool)
+            .arg("--store")
+            .arg(&migrated)
+            .arg("--root-pem")
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+    pem(&fidont_pi::attestation::root_ca_cert_and_subject(CertSigAlg::P384).0);
+    let before = fs::read(&migrated).unwrap();
+    assert!(!bind().status.success());
+    assert_eq!(before, fs::read(&migrated).unwrap());
+    pem(&generated.root_cert_der);
+    let output = bind();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read_profile(&open(migrated)).name(), "external");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn merged_revisions_follow_their_batch() {
+    let c = ControlState::new(UpMode::Auto, 0, false, PathBuf::new());
+    let status = |id| c.revision("algorithms", Some(id)).unwrap().1;
+    let a = c.set_algorithm_enabled("cred", -7, false).unwrap();
+    let b = c.set_algorithm_enabled("cred", -35, false).unwrap();
+    let d = c.set_disabled_algorithms("ps", vec![]).unwrap();
+    let (batch, cred, _) = c.take_algorithms((vec![], vec![])).unwrap();
+    assert!(cred.contains(&-7) && cred.contains(&-35));
+    let old = c.set_algorithm_enabled("cred", -7, true).unwrap();
+    let new = c.set_algorithm_enabled("cred", -7, false).unwrap();
+    assert_eq!(status(old), "superseded");
+    assert_eq!(status(a), "applying");
+    c.finish_algorithms(batch, true);
+    for id in [a, b, d] {
+        assert_eq!(status(id), "committed");
+    }
+    assert_eq!(status(new), "queued");
+    let (batch, _, _) = c.take_algorithms((cred, vec![])).unwrap();
+    c.finish_algorithms(batch, false);
+    assert_eq!(status(new), "failed");
+}
+
+#[test]
+fn reject_empty_credentials_before_queue_or_commit() {
+    let c = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+    let all: Vec<i64> = opensk::ctap::SUPPORTED_CRED_PARAMS
+        .iter()
+        .map(|p| p.alg as i64)
+        .collect();
+    assert!(c.set_disabled_algorithms("cred", all.clone()).is_err());
+    assert!(!c.has_pending_algorithms());
+    let id = c.apply_algorithm_preset("cred", "es256").unwrap();
+    assert!(c.set_algorithm_enabled("cred", -7, false).is_err());
+    assert_eq!(c.revision("algorithms", None), Some((id, "queued")));
+    let mut env = PiEnv::new(None, SharedHid::new(MemoryHidTransport::default()), c).unwrap();
+    let before = env.read_persisted_algorithms();
+    assert!(env.update_algorithms(Some(&all), Some(&[-7])).is_err());
+    assert_eq!(before, env.read_persisted_algorithms());
+}
+
+#[test]
+fn prepared_candidate_stays_stable_on_startup() {
+    let dir = std::env::temp_dir().join(format!("fidont-init-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let original = dir.join("original.bin");
+    let candidate = dir.join("candidate.bin");
+    fs::write(&original, vec![0xff; 32 * 4096]).unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+            .arg("--store")
+            .arg(&original)
+            .args(["--prepare-deployment", "--out"])
+            .arg(&candidate)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let before = fs::read(&candidate).unwrap();
+    let control = Arc::new(ControlState::new(
+        UpMode::Interactive,
+        0,
+        false,
+        PathBuf::new(),
+    ));
+    let env = PiEnv::new(
+        Some(candidate.clone()),
+        SharedHid::new(MemoryHidTransport::default()),
+        control.clone(),
+    )
+    .unwrap();
+    control.publish_authenticator(&mut opensk::Ctap::new(env), None);
+    assert!(before == fs::read(candidate).unwrap());
+    assert!(fs::read(original).unwrap() == vec![0xff; 32 * 4096]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_legacy_algorithm_settings_preserved() {
+    let dir = std::env::temp_dir().join(format!("fidont-invalid-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let out = dir.join("candidate.bin");
+    let open = || {
+        PiEnv::new(
+            Some(path.clone()),
+            SharedHid::new(MemoryHidTransport::default()),
+            Arc::new(ControlState::new(
+                UpMode::Interactive,
+                0,
+                false,
+                PathBuf::new(),
+            )),
+        )
+    };
+    let all: Vec<u8> = opensk::ctap::SUPPORTED_CRED_PARAMS
+        .iter()
+        .flat_map(|p| (p.alg as i64).to_le_bytes())
+        .collect();
+    for bad in [all, vec![1]] {
+        open()
+            .unwrap()
+            .insert(
+                opensk::api::persist::keys::DISABLED_CREDENTIAL_ALGORITHMS,
+                &bad,
+            )
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(open().is_err());
+        let result = Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+            .arg("--store")
+            .arg(&path)
+            .args(["--migrate-store", "--out"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(!result.status.success() && !out.exists());
+        assert!(before == fs::read(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_denials_survive_other_waits() {
+    use fidont_pi::control::{PresenceOwner::*, UpDecision};
+    let c = ControlState::new(UpMode::Interactive, 0, false, PathBuf::new());
+    let a = HidU2f([1; 4]);
+    for owner in [a, CcidU2f] {
+        c.begin_request(owner, Some([8; 32]));
+        c.decline_up("test");
+    }
+    c.begin_up_wait(Hid);
+    c.end_up_wait(Hid);
+    assert_eq!(c.poll_u2f(a, [9; 32], true), None);
+    assert_eq!(c.poll_u2f(a, [8; 32], false), Some(UpDecision::Decline));
+    assert_eq!(c.poll_u2f(a, [8; 32], true), None);
+    c.end_up_wait(CcidU2f);
+    assert_eq!(c.poll_u2f(CcidU2f, [8; 32], true), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_parent_keeps_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("fidont-mode-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let store = dir.join("store.bin");
+    PiEnv::new(
+        Some(store.clone()),
+        SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(
+            UpMode::Interactive,
+            0,
+            false,
+            PathBuf::new(),
+        )),
+    )
+    .unwrap();
+    PackedAttestationConfig::default().save(&store).unwrap();
+    let mode = |p: &PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o755);
+    assert_eq!(mode(&store), 0o600);
+    assert_eq!(mode(&PackedAttestationConfig::sidecar_path(&store)), 0o600);
+    fs::remove_dir_all(dir).unwrap();
+}

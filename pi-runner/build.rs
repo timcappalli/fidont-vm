@@ -93,6 +93,7 @@ fn main() {
         "src",
         "tests",
         "scripts",
+        "systemd",
         "../metadata",
         "install-pi5.sh",
         "package-bundle.sh",
@@ -111,6 +112,22 @@ fn main() {
     println!(
         "cargo:rustc-env=FIDONT_SOURCE_SHA256={}",
         String::from_utf8_lossy(&digest.stdout).trim()
+    );
+    for path in ["vendor", ".cargo/config.toml"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let vendor = Command::new("python3")
+        .args(["-B", "scripts/release_provenance.py", "--vendor"])
+        .output()
+        .expect("vendor fingerprint");
+    assert!(
+        vendor.status.success(),
+        "vendor fingerprint: {}",
+        String::from_utf8_lossy(&vendor.stderr)
+    );
+    println!(
+        "cargo:rustc-env=FIDONT_VENDOR_SHA256={}",
+        String::from_utf8_lossy(&vendor.stdout).trim()
     );
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
 

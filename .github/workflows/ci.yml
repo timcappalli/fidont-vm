@@ -46,6 +46,7 @@ jobs:
           bash -n pi-runner/package-bundle.sh
           bash -n vm-builder/build-touchly2.sh
           python3 vm-builder/test_release.py
+          python3 vm-builder/test_recovery.py
       - name: Install pinned Rust toolchain
         run: rustup show
         working-directory: pi-runner

@@ -105,7 +105,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
@@ -438,6 +438,17 @@ pub fn generate_mds3_metadata_json(
     info: &AuthenticatorGetInfoResponse,
     packed_cfg: PackedAttestationConfig,
 ) -> String {
+    metadata_for_profile(
+        info,
+        &crate::attestation::BatchProfile::Generated(packed_cfg),
+    )
+}
+
+pub fn metadata_for_profile(
+    info: &AuthenticatorGetInfoResponse,
+    profile: &crate::attestation::BatchProfile,
+) -> String {
+    use crate::attestation::BatchProfile;
     let (aaguid_uuid, _) = format_aaguid_uuid(&info.aaguid);
     let fw_version = info.firmware_version.unwrap_or(0);
 
@@ -477,8 +488,12 @@ pub fn generate_mds3_metadata_json(
     if let Some(mtc_root) = mtc_root_opt {
         roots.push(mtc_root);
     }
-    if supports_packed {
-        let (packed_root_der, _) = root_ca_cert_and_subject(packed_cfg.cert_sig);
+    let packed_root = match profile {
+        BatchProfile::Generated(cfg) => Some(root_ca_cert_and_subject(cfg.cert_sig).0),
+        BatchProfile::External(root) => Some(root.clone()),
+        _ => None,
+    };
+    if supports_packed && let Some(packed_root_der) = packed_root {
         let packed_root_b64 = base64_encode(&packed_root_der);
         if !roots.contains(&packed_root_b64) {
             roots.push(packed_root_b64);
@@ -538,12 +553,43 @@ pub fn generate_mds3_metadata_json(
         )
     };
 
+    let label = match profile {
+        BatchProfile::Generated(cfg) => format!(
+            "Packed Batch: {} / Root+Leaf: {}",
+            cfg.batch_key.label(),
+            cfg.cert_sig.label()
+        ),
+        BatchProfile::Surrogate => "Self-attestation".into(),
+        BatchProfile::External(_) => "External batch".into(),
+        BatchProfile::Unknown => "Batch issuer unavailable".into(),
+    };
+    let types = if matches!(profile, BatchProfile::Surrogate) {
+        r#""basic_surrogate""#
+    } else {
+        r#""basic_full", "basic_surrogate""#
+    };
     let desc = format!(
-        "Fidont Post-Quantum Authenticator (Packed Batch: {} / Root+Leaf: {}, {} algorithms enabled)",
-        packed_cfg.batch_key.label(),
-        packed_cfg.cert_sig.label(),
+        "Fidont Post-Quantum Authenticator ({label}, {} algorithms enabled)",
         auth_alg_names.len()
     );
+    // Both Pi and VM run the software authenticator via a USB gadget.
+    // MDS reserves FIDO2 1.2. Do not infer CTAP versions from U2F.
+    let upv = [("FIDO_2_0", 0), ("FIDO_2_1", 1), ("FIDO_2_3", 3)]
+        .into_iter()
+        .filter(|(v, _)| info.versions.iter().any(|s| s == v))
+        .map(|(_, minor)| format!(r#"{{ "major": 1, "minor": {minor} }}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let attachment = if info
+        .transports
+        .as_ref()
+        .is_some_and(|v| v.iter().any(|t| matches!(t, AuthenticatorTransport::Usb)))
+    {
+        r#""external", "wired""#
+    } else {
+        r#""external""#
+    };
+    // Overall cryptoStrength is unknown for the mixed experimental profiles.
     let get_info_json = get_info_to_json(info);
 
     format!(
@@ -554,12 +600,7 @@ pub fn generate_mds3_metadata_json(
   "authenticatorVersion": {fw_version},
   "protocolFamily": "fido2",
   "schema": 3,
-  "upv": [
-    {{ "major": 1, "minor": 0 }},
-    {{ "major": 1, "minor": 1 }},
-    {{ "major": 1, "minor": 2 }},
-    {{ "major": 1, "minor": 3 }}
-  ],
+  "upv": [{upv}],
   "authenticationAlgorithms": [
 {auth_algs_json}
   ],
@@ -568,8 +609,7 @@ pub fn generate_mds3_metadata_json(
     "cose"
   ],
   "attestationTypes": [
-    "basic_full",
-    "basic_surrogate"
+    {types}
   ],
   "attestationFormats": [
 {top_att_formats_json}
@@ -577,10 +617,9 @@ pub fn generate_mds3_metadata_json(
   "userVerificationDetails": [
 {uv_details_json}
   ],
-  "keyProtection": [ "hardware" ],
-  "matcherProtection": [ "on_chip" ],
-  "cryptoStrength": 128,
-  "attachmentHint": [ "external", "wired" ],
+  "keyProtection": [ "software" ],
+  "matcherProtection": [ "software" ],
+  "attachmentHint": [ {attachment} ],
   "tcDisplay": [],
   "attestationRootCertificates": [
 {roots_json}
@@ -755,6 +794,16 @@ mod tests {
 
         let info = ctap.get_info().unwrap();
         let json = generate_mds3_metadata_json(&info, cfg);
+        assert!(json.contains(r#""keyProtection": [ "software" ]"#));
+        assert!(json.contains(r#""matcherProtection": [ "software" ]"#));
+        assert!(!json.contains("cryptoStrength"));
+        assert!(!json.contains(r#""minor": 2"#));
+        for (v, m) in [("FIDO_2_0", 0), ("FIDO_2_1", 1), ("FIDO_2_3", 3)] {
+            assert_eq!(
+                json.contains(&format!(r#""major": 1, "minor": {m}"#)),
+                info.versions.iter().any(|x| x == v)
+            );
+        }
         // Without MTC or enterprise provisioning:
         assert!(!json.contains("\"ep\":"));
         assert!(json.contains("\"authenticatorConfigCommands\": [ 2, 3 ]"));

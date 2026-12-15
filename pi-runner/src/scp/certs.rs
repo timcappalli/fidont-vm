@@ -120,7 +120,7 @@ impl ScpKeySeeds {
 
     pub fn load_or_create(path: Option<&Path>) -> io::Result<Self> {
         if let Some(p) = path
-            && p.exists()
+            && p.try_exists()?
         {
             #[cfg(unix)]
             {
@@ -141,41 +141,12 @@ impl ScpKeySeeds {
         }
         let generated = Self::random();
         if let Some(p) = path {
-            if let Some(parent) = p.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                }
-            }
-            let tmp_path = p.with_extension("bin.tmp");
-            {
-                use std::io::Write as _;
-                let mut opts = fs::OpenOptions::new();
-                opts.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let mut file = opts.open(&tmp_path)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-                }
-                file.write_all(&generated.to_bytes())?;
-                file.sync_all()?;
-            }
-            fs::rename(&tmp_path, p)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(p, fs::Permissions::from_mode(0o600))?;
-            }
+            use std::io::Write as _;
+            crate::publish_private(p, true, |file| {
+                file.write_all(&generated.to_bytes())
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(io::Error::other)?;
         }
         Ok(generated)
     }
@@ -921,8 +892,24 @@ mod tests {
         let mut inner_7f21 = wrap_tlv_u16(0x7F21, &mat.ca_cert_scp11b);
         inner_7f21.extend_from_slice(&wrap_tlv_u16(0x7F21, &mat.leaf_cert_scp11b));
         let bf21_wrapped = wrap_tlv_u16(0xBF21, &inner_7f21);
-        let pk2 = verify_bf21_cert_chain(&bf21_wrapped, ScpSuite::Scp11bP256, Some(&mat.ca_cert_scp11b))
-            .expect("7F21-wrapped BF21 verified");
+        let pk2 = verify_bf21_cert_chain(
+            &bf21_wrapped,
+            ScpSuite::Scp11bP256,
+            Some(&mat.ca_cert_scp11b),
+        )
+        .expect("7F21-wrapped BF21 verified");
         assert_eq!(pk2.len(), 65);
     }
+}
+
+#[test]
+fn persistent_seeds_survive_restart_and_corruption() {
+    let path = std::env::temp_dir().join(format!("fidont-seeds-{}", rand::random::<u64>()));
+    let load = || ScpKeySeeds::load_or_create(Some(&path));
+    let seeds = load().unwrap().to_bytes();
+    assert_eq!(load().unwrap().to_bytes(), seeds);
+    fs::write(&path, b"broken").unwrap();
+    assert!(load().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"broken");
+    fs::remove_file(path).unwrap();
 }

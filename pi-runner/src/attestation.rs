@@ -161,27 +161,49 @@ pub fn write_profile(
     store.insert(PACKED_PROFILE, &bytes)
 }
 
-/// Absent = legacy store. A changed certificate must not inherit a previous root.
-pub fn read_profile(store: &impl Persist) -> Result<Option<PackedAttestationConfig>, ()> {
-    let Some(bytes) = store.find(PACKED_PROFILE).map_err(|_| ())? else {
-        return Ok(None);
-    };
-    let (digest, profile) = bytes.split_at_checked(32).ok_or(())?;
-    let cert = store
-        .get_attestation(AttestationId::Batch)
-        .map_err(|_| ())?
-        .ok_or(())?;
-    if digest != &Sha256::digest(&cert.certificate)[..] {
-        return Err(());
+#[derive(Clone, Debug, Default)]
+pub enum BatchProfile {
+    #[default]
+    Unknown,
+    Surrogate,
+    Generated(PackedAttestationConfig),
+    External(Vec<u8>),
+}
+
+impl BatchProfile {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Surrogate => "self",
+            Self::Generated(_) => "generated",
+            Self::External(_) => "external",
+        }
     }
-    let (batch, sig) = std::str::from_utf8(profile)
-        .map_err(|_| ())?
-        .split_once(':')
-        .ok_or(())?;
-    Ok(Some(PackedAttestationConfig {
-        batch_key: BatchKeyAlg::parse(batch).ok_or(())?,
-        cert_sig: CertSigAlg::parse(sig).ok_or(())?,
-    }))
+}
+
+/// A format advertised by GetInfo does not establish which root is active.
+pub fn read_profile(store: &impl Persist) -> BatchProfile {
+    let cert = match store.get_attestation(AttestationId::Batch) {
+        Ok(None) => return BatchProfile::Surrogate,
+        Ok(Some(cert)) => cert,
+        Err(_) => return BatchProfile::Unknown,
+    };
+    let parse = || {
+        let bytes = store.find(PACKED_PROFILE).ok()??;
+        let (digest, profile) = bytes.split_at_checked(32)?;
+        if digest != &Sha256::digest(&cert.certificate)[..] {
+            return None;
+        }
+        if let Some(root) = profile.strip_prefix(b"der:") {
+            return (!root.is_empty()).then(|| BatchProfile::External(root.to_vec()));
+        }
+        let (batch, sig) = std::str::from_utf8(profile).ok()?.split_once(':')?;
+        Some(BatchProfile::Generated(PackedAttestationConfig {
+            batch_key: BatchKeyAlg::parse(batch)?,
+            cert_sig: CertSigAlg::parse(sig)?,
+        }))
+    };
+    parse().unwrap_or_default()
 }
 
 impl PackedAttestationConfig {
@@ -210,55 +232,15 @@ impl PackedAttestationConfig {
 
     pub fn save(&self, store_path: &Path) -> Result<(), String> {
         let path = Self::sidecar_path(store_path);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
         let json = format!(
             "{{\"batch_key\":\"{}\",\"cert_sig\":\"{}\"}}\n",
             self.batch_key.as_str(),
             self.cert_sig.as_str()
         );
-        let tmp_path = path.with_extension("json.tmp");
-        {
-            use std::io::Write as _;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("Failed to chmod {}: {e}", tmp_path.display()))?;
-            }
-            file.write_all(json.as_bytes())
-                .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
-            file.sync_all()
-                .map_err(|e| format!("Failed to sync {}: {e}", tmp_path.display()))?;
-        }
-        fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("Failed to save {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
-        }
-        Ok(())
+        use std::io::Write as _;
+        crate::publish_private(&path, false, |file| {
+            file.write_all(json.as_bytes()).map_err(|e| e.to_string())
+        })
     }
 }
 

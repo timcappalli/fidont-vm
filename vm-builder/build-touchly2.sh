@@ -87,7 +87,9 @@ for f in prov_path.parent.rglob("*"):
                 "size_bytes": f.stat().st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()
             }
 sys.path.insert(0, str(pi_runner / "scripts"))
-from release_provenance import inventory_digest
+from release_provenance import inventory_digest, vendor_digest
+if vendor_digest(inventory) != prov.get("vendor_sha256"):
+    raise SystemExit("Offline dependency inventory mismatch")
 if inventory_digest(inventory) != prov.get("source_sha256") or type(prov.get("source_dirty")) is not bool:
     raise SystemExit("Missing or inconsistent source identity")
 if inventory != prov.get("artifacts"):
@@ -123,8 +125,8 @@ out_dir, exp_ver, exp_fc, exp_oc, exp_tc = sys.argv[1:6]
 out_path = pathlib.Path(out_dir)
 
 sys.path.insert(0, str(pathlib.Path.cwd() / "scripts"))
-from release_provenance import verify_binary, source_digest
-expected = dict(source_sha256=source_digest(pathlib.Path.cwd().parent), fidont_vm_version=exp_ver, fidont_vm_commit=exp_fc,
+from release_provenance import verify_binary, source_digest, vendor_tree, verify_helper
+expected = dict(vendor_sha256=vendor_tree(pathlib.Path.cwd()), source_sha256=source_digest(pathlib.Path.cwd().parent), fidont_vm_version=exp_ver, fidont_vm_commit=exp_fc,
                 opensk_commit=exp_oc, rust_toolchain=exp_tc)
 arm64_bin = out_path / "fidont-pi-arm64"
 identity = verify_binary(arm64_bin, expected, "arm64")
@@ -134,6 +136,10 @@ if json.loads(cli) != identity:
 amd64_bin = out_path / "fidont-pi-amd64"
 if amd64_bin.is_file():
     verify_binary(amd64_bin, expected, "amd64")
+for arch in ("arm64", "amd64"):
+    helper = out_path / f"fidont-provision-store-linux-{arch}"
+    if helper.exists():
+        verify_helper(helper.read_bytes(), expected, arch)
 print("==> Verified compiled build identity for built fidont-pi binaries.")
 PY
 
@@ -188,8 +194,10 @@ if expected_oc:
 if expected_tc:
     if not (b.get("rust_toolchain") == expected_tc): raise SystemExit(f"rust_toolchain mismatch: {b.get('rust_toolchain')} != {expected_tc}")
 sys.path.insert(0, "scripts")
-from release_provenance import PROFILE, verify_algorithms, source_digest
+from release_provenance import PROFILE, verify_algorithms, source_digest, vendor_tree
 from pathlib import Path
+if expected_tc and b.get("vendor_sha256") != vendor_tree(Path.cwd()):
+    raise SystemExit("Installed dependency fingerprint mismatch")
 if expected_tc and b.get("source_sha256") != source_digest(Path.cwd().parent):
     raise SystemExit("Installed source fingerprint mismatch")
 if expected_tc and any(b.get(k) != v or st.get(k) != v for k, v in PROFILE.items()):
@@ -243,41 +251,18 @@ if $deploy; then
 
   echo "==> Creating versioned backup in ${BACKUP_DIR} (previous version: ${PREV_VERSION:-unknown})..."
   sudo install -d -m 0700 "$BACKUP_DIR"
-  declare -A BACKUP_SHA=()
-  BACKED_UP_BINS=()
-  for bin in fidont-pi fidont-provision-store fidont-usb-gadget.sh; do
-    if sudo test -f "/usr/local/bin/${bin}"; then
-      sudo cp -p "/usr/local/bin/${bin}" "${BACKUP_DIR}/${bin}"
-      BACKUP_SHA["$bin"]=$(sudo sha256sum "${BACKUP_DIR}/${bin}" | awk '{print $1}')
-      BACKED_UP_BINS+=("$bin")
-    fi
-  done
-
+  STATE_TOOL="$PWD/scripts/deploy_state.py"
+  trap 'sudo systemctl start fidont-pi; exit 1' INT TERM HUP
+  sudo systemctl stop fidont-pi
+  if ! sudo python3 -I "$STATE_TOOL" prepare "$BACKUP_DIR" "$PREV_FIDONT_COMMIT" "$EXPECTED_FIDONT_COMMIT" "$out/fidont-provision-store-linux-arm64" "$out/fidont-pi-arm64" "$GADGET_SH"; then
+    sudo systemctl start fidont-pi
+    exit 1
+  fi
   rollback_deploy() {
-    local reason="${1:-unknown}"
-    set +e
-    echo "ERROR: Deployment failed (${reason}); rolling back from ${BACKUP_DIR}..." >&2
-    local restore_ok=true
-    for bin in "${BACKED_UP_BINS[@]}"; do
-      if ! sudo test -f "${BACKUP_DIR}/${bin}"; then
-        echo "CRITICAL: Expected backup missing: ${BACKUP_DIR}/${bin}" >&2
-        restore_ok=false
-        continue
-      fi
-      if ! sudo install -m 0755 "${BACKUP_DIR}/${bin}" "/usr/local/bin/${bin}"; then
-        echo "CRITICAL: Failed to restore /usr/local/bin/${bin}" >&2
-        restore_ok=false
-        continue
-      fi
-      local restored_sha
-      restored_sha=$(sudo sha256sum "/usr/local/bin/${bin}" | awk '{print $1}')
-      if [[ "$restored_sha" != "${BACKUP_SHA[$bin]}" ]]; then
-        echo "CRITICAL: Restored /usr/local/bin/${bin} sha256 mismatch: ${restored_sha} != ${BACKUP_SHA[$bin]}" >&2
-        restore_ok=false
-      fi
-    done
-    if ! $restore_ok; then
-      echo "CRITICAL: One or more backed-up binaries failed to restore cleanly!" >&2
+    trap - INT TERM HUP
+    sudo systemctl stop fidont-pi || exit 1
+    if ! sudo python3 -I "$STATE_TOOL" recover "$BACKUP_DIR"; then
+      echo "Recovery stopped to preserve changed state. Service stopped, snapshot at $BACKUP_DIR" >&2
       exit 1
     fi
     if ! sudo systemctl restart fidont-pi; then
@@ -293,10 +278,9 @@ if $deploy; then
   }
 
   # Run each deployment phase with explicit failure handling (independent of ERR trap inheritance)
+  trap 'rollback_deploy interrupted' INT TERM HUP
   deploy_install_and_verify() {
-    sudo install -m 0755 "$out/fidont-pi-arm64" /usr/local/bin/fidont-pi || return 1
-    sudo install -m 0755 "$out/fidont-provision-store-linux-arm64" /usr/local/bin/fidont-provision-store || return 1
-    sudo install -m 0755 "$GADGET_SH" /usr/local/bin/fidont-usb-gadget.sh || return 1
+    sudo python3 -I "$STATE_TOOL" migrate "$BACKUP_DIR" || return 1
     sudo chmod 0700 /var/lib/fidont || return 1
     for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
       if sudo test -f "$secret_file"; then
@@ -312,6 +296,7 @@ if $deploy; then
   if ! deploy_install_and_verify; then
     rollback_deploy "install, restart, or health check failure"
   fi
+  trap - INT TERM HUP
   echo "==> Deployment SUCCEEDED for v${EXPECTED_VERSION} (backup retained at ${BACKUP_DIR})"
 fi
 
@@ -403,6 +388,7 @@ with (out_dir.parent / "source.tar.gz").open("rb") as stream:
     source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
 out_prov = {
     "schema_version": 2,
+    "vendor_sha256": prov["vendor_sha256"],
     "source_archive_sha256": source_sha,
     "fidont_vm_version": ct.get("package", {}).get("version", ""),
     "source_sha256": prov["source_sha256"], "source_dirty": prov["source_dirty"],
@@ -415,7 +401,11 @@ out_prov = {
     "artifacts": artifacts,
 }
 sys.path.insert(0, str(pi_runner / "scripts"))
-from release_provenance import verify_binary, TARGETS
+from release_provenance import verify_binary, TARGETS, verify_helper
+out_prov["helpers"] = {
+    arch: verify_helper((out_dir / f"fidont-provision-store-linux-{arch}").read_bytes(), out_prov, arch)
+    for arch in TARGETS if f"fidont-provision-store-linux-{arch}" in artifacts
+}
 out_prov["applications"] = {
     arch: verify_binary(out_dir / f"fidont-pi-{arch}", out_prov, arch)
     for arch in TARGETS if f"fidont-pi-{arch}" in artifacts
